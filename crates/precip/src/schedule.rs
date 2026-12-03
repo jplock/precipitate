@@ -361,7 +361,7 @@ async fn set_status(
 }
 
 pub(crate) fn today() -> Date {
-    jiff::Zoned::now().date()
+    jiff::ZonedDateTime::now().date()
 }
 
 fn print_metrics(m: &precip_db::Metrics) {

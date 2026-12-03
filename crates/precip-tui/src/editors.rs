@@ -310,7 +310,7 @@ impl App {
             blackouts,
             waves,
             rows: Vec::new(),
-            today: jiff::Zoned::now().date(),
+            today: jiff::ZonedDateTime::now().date(),
             state,
             input: None,
             confirming_delete: false,

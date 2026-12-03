@@ -78,7 +78,7 @@ pub(crate) fn draw_scans(app: &mut App, frame: &mut Frame, area: Rect) {
         .iter()
         .map(|s| {
             let duration = match s.finished {
-                Some(f) => format!("{}s", (f - s.started).get_seconds()),
+                Some(f) => format!("{}s", (f - s.started).as_secs()),
                 None => "in progress".to_string(),
             };
             ListItem::new(Line::from(vec![

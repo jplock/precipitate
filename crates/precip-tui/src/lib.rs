@@ -347,7 +347,7 @@ impl App {
     }
 
     fn refresh_on_new_day(&mut self) -> Result<(), TuiError> {
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         if self.schedule.as_ref().is_some_and(|v| v.today != today) {
             self.note(format!("new day, {today}: schedule recomputed"));
             self.recompute_schedule(Trigger::Open)?;
