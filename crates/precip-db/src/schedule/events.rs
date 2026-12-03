@@ -133,7 +133,7 @@ impl Store {
         for e in &events {
             // The log is accepted as written: each event passed the
             // checks of its day, and those checks may have changed since.
-            let day = e.at.to_zoned(jiff::tz::TimeZone::UTC).date();
+            let day = e.at.to_zoned_datetime(jiff::tz::TimeZone::UTC).date();
             Self::project(&mut tx, &e.event, e.at, day, false).await?;
         }
         tx.commit().await?;

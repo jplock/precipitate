@@ -139,7 +139,7 @@ impl App {
     ) -> Result<(), TuiError> {
         let Some(store) = &self.store else { return Ok(()) };
         let rt = tokio::runtime::Handle::current();
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         let rules = rt.block_on(store.global_rules())?;
         // Every change already produced a version through the event log;
         // only opening the workspace (a new day) computes afresh.
@@ -202,7 +202,7 @@ impl App {
         note: Option<&str>,
     ) -> Result<(), TuiError> {
         let Some(store) = &self.store else { return Ok(()) };
-        let today = jiff::Zoned::now().date();
+        let today = jiff::ZonedDateTime::now().date();
         let result =
             tokio::runtime::Handle::current().block_on(store.set_pair_status(
                 workload,

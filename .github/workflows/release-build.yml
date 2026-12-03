@@ -195,7 +195,7 @@ jobs:
           TARGET: ${{ matrix.target }}
         run: |
           docker run --rm -v "$PWD:/work" -w /work -e TARGET -e PROFILE \
-            rust:1.100.0-alpine sh -ec '
+            rust:1.100.1-alpine sh -ec '
               apk add --no-cache musl-dev
               cargo build --profile "${PROFILE}" --locked -p precip --target "${TARGET}"
             '

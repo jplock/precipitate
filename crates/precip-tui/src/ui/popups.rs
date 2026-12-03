@@ -373,7 +373,7 @@ pub(crate) fn draw_pair_editor(app: &mut App, frame: &mut Frame) {
         popup_rect(frame, 84, u16::try_from(ed.rows.len()).unwrap_or(8) + 5);
     frame.render_widget(Clear, popup);
     let p = &ed.pair;
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let selected = ed.state.selected().unwrap_or(1);
     let items: Vec<ListItem> = ed
         .rows
@@ -465,7 +465,7 @@ pub(crate) fn draw_holiday_picker(app: &mut App, frame: &mut Frame) {
         u16::try_from(p.holidays.len()).unwrap_or(11) + 5,
     );
     frame.render_widget(Clear, popup);
-    let today = jiff::Zoned::now().date();
+    let today = jiff::ZonedDateTime::now().date();
     let items: Vec<ListItem> = p
         .holidays
         .iter()

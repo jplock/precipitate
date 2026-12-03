@@ -437,7 +437,7 @@ impl Store {
             .lock()
             .ok()
             .and_then(|t| *t)
-            .unwrap_or_else(|| jiff::Zoned::now().date())
+            .unwrap_or_else(|| jiff::ZonedDateTime::now().date())
     }
 
     #[cfg(test)]
