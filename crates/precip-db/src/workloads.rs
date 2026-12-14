@@ -11,8 +11,8 @@ use crate::{DbError, Store};
 use precip_engine::sizing::inputs::{self, SizedInstance};
 use precip_engine::{group, terraform};
 use precip_types::{
-    Arn, Disposition, GroupingConfig, MemberMap, PairKey, ResourceKind,
-    WorkloadMember, WorkloadName, member_map,
+    Arn, Disposition, GroupingConfig, MemberMap, PairKey, WorkloadMember,
+    WorkloadName, member_map,
 };
 use sea_query::{
     Expr, ExprTrait, Func, IntoColumnRef, OnConflict, Order, Query,
@@ -80,6 +80,13 @@ pub(crate) fn group_concat(col: impl IntoColumnRef) -> Expr {
 impl Store {
     /// The disposition given to every new workload and environment pair.
     pub async fn default_disposition(&self) -> Result<Disposition, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::default_disposition_in(&mut conn).await
+    }
+
+    pub async fn default_disposition_in(
+        conn: &mut SqliteConnection,
+    ) -> Result<Disposition, DbError> {
         let row = (Query::select()
             .column(Settings::Value)
             .from(Settings::Table)
@@ -88,7 +95,7 @@ impl Store {
                     .eq(Setting::DefaultDisposition.as_str()),
             ))
         .bound()
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         row.parsed("value")
     }
@@ -146,11 +153,24 @@ impl Store {
         scan_id: &str,
         cfg: &GroupingConfig,
     ) -> Result<GroupStats, DbError> {
-        let seq = self.seq_of(scan_id).await?;
-        let resources = self.live_resources(seq).await?;
-        let relationships = self.live_relationships(seq).await?;
-        let overrides = self.overrides().await?;
-        let aliases = self.aliases().await?;
+        let mut tx = self.pool.begin().await?;
+        let stats = Self::group_scan_in(&mut tx, scan_id, cfg).await?;
+        tx.commit().await?;
+        Ok(stats)
+    }
+
+    /// Grouping inside the caller's transaction, so it reads what the
+    /// transaction has written and commits with it.
+    pub(crate) async fn group_scan_in(
+        tx: &mut SqliteConnection,
+        scan_id: &str,
+        cfg: &GroupingConfig,
+    ) -> Result<GroupStats, DbError> {
+        let seq = Self::seq_of_in(tx, scan_id).await?;
+        let resources = Self::live_resources_in(tx, seq).await?;
+        let relationships = Self::live_relationships_in(tx, seq).await?;
+        let overrides = Self::overrides_in(tx).await?;
+        let aliases = Self::aliases_in(tx).await?;
         let members = group::group(
             &group::Input {
                 resources: &resources,
@@ -161,8 +181,7 @@ impl Store {
             cfg,
         )?;
 
-        let default = self.default_disposition().await?.as_str();
-        let mut tx = self.pool.begin().await?;
+        let default = Self::default_disposition_in(tx).await?.as_str();
         (Query::delete()
             .from_table(WorkloadMembers::Table)
             .and_where(Expr::col(WorkloadMembers::ScanId).eq(scan_id)))
@@ -250,8 +269,6 @@ impl Store {
                 .await?;
             }
         }
-        tx.commit().await?;
-
         let unassigned = members
             .iter()
             .filter(|m| m.signal == precip_types::GroupingSignal::Unassigned)
@@ -273,11 +290,18 @@ impl Store {
     pub async fn aliases(
         &self,
     ) -> Result<BTreeMap<WorkloadName, WorkloadName>, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::aliases_in(&mut conn).await
+    }
+
+    pub async fn aliases_in(
+        conn: &mut SqliteConnection,
+    ) -> Result<BTreeMap<WorkloadName, WorkloadName>, DbError> {
         let rows = (Query::select()
             .columns([WorkloadAliases::Alias, WorkloadAliases::Workload])
             .from(WorkloadAliases::Table))
         .bound()
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -720,28 +744,13 @@ impl Store {
         let relationships = self.live_relationships(seq).await?;
         let members = self.members(scan_id).await?;
         let dispositions = self.pair_dispositions().await?;
-        // An instance with no placement is in no pair, so sizing leaves it
-        // out. Grouping places every instance, so this means the scan was
-        // stored and not grouped.
-        let unplaced = resources
-            .iter()
-            .filter(|r| r.kind() == ResourceKind::Instance)
-            .filter(|r| !members.contains_key(r.arn.as_str()))
-            .count();
-        if unplaced > 0 {
-            tracing::warn!(
-                scan = scan_id,
-                unplaced,
-                "instances with no workload are left out of sizing; group the scan"
-            );
-        }
         Ok(inputs::sized_instances(
             &resources,
             &relationships,
             &members,
             &dispositions,
             profile,
-        ))
+        )?)
     }
 
     /// Oxide Terraform for one pair's resources at a scan.
@@ -838,8 +847,8 @@ impl Store {
     }
 
     /// Manual placements by ARN.
-    pub(crate) async fn overrides(
-        &self,
+    pub(crate) async fn overrides_in(
+        conn: &mut SqliteConnection,
     ) -> Result<BTreeMap<Arn, PairKey>, DbError> {
         let rows = (Query::select()
             .columns([
@@ -849,7 +858,7 @@ impl Store {
             ])
             .from(WorkloadOverrides::Table))
         .bound()
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
             .map(|row| {

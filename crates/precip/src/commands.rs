@@ -211,11 +211,10 @@ pub(crate) async fn scan_and_store(
         .await
         .context("saving the scan selection")?;
     let scan = estate.scan(progress).await.context("scanning estate")?;
-    let stats = store.record_scan(&scan).await.context("storing scan")?;
-    let grouped = store
-        .group_scan(&scan.id, &precip_types::GroupingConfig::default())
+    let (stats, grouped) = store
+        .store_scan(&scan, &precip_types::GroupingConfig::default())
         .await
-        .context("grouping workloads")?;
+        .context("storing and grouping the scan")?;
     let pruned = store
         .prune_stale_pairs(&scan.id, true)
         .await

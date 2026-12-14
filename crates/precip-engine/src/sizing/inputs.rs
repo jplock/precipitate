@@ -278,15 +278,23 @@ impl From<&SizedInstance> for Instance {
     }
 }
 
+/// An instance at the scan that grouping has not placed. It belongs to no
+/// pair, so sizing it would mean leaving it out of every total.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("instance {0} has no workload; group the scan before sizing it")]
+pub struct Unplaced(pub Arn);
+
 /// Instances in pairs with a sized disposition, with their type and
-/// volume data resolved and fit assessed against `profile`.
+/// volume data resolved and fit assessed against `profile`. Every
+/// instance must be placed: one that is not is an error, never a smaller
+/// total.
 pub fn sized_instances(
     resources: &ResourceMap,
     relationships: &BTreeSet<Relationship>,
     members: &MemberMap,
     dispositions: &BTreeMap<PairKey, Disposition>,
     profile: &Profile,
-) -> Vec<SizedInstance> {
+) -> Result<Vec<SizedInstance>, Unplaced> {
     // Instance types by (region, name).
     let mut types: HashMap<(&str, &str), &body::InstanceType> = HashMap::new();
     for r in resources {
@@ -308,7 +316,9 @@ pub fn sized_instances(
     let mut out = Vec::new();
     for r in resources {
         let Body::Instance(inst) = &r.body else { continue };
-        let Some(m) = members.get(r.arn.as_str()) else { continue };
+        let Some(m) = members.get(r.arn.as_str()) else {
+            return Err(Unplaced(r.arn.clone()));
+        };
         let Some(disposition) =
             dispositions.get(&m.pair).copied().filter(|d| d.is_sized())
         else {
@@ -388,7 +398,7 @@ pub fn sized_instances(
         });
     }
     out.sort_by(|a, b| (&a.pair, &a.name).cmp(&(&b.pair, &b.name)));
-    out
+    Ok(out)
 }
 
 /// What fit assessment looks at.
@@ -683,6 +693,7 @@ mod tests {
                 &dispositions,
                 &gen1(),
             )
+            .expect("the instance is placed")
             .remove(0)
         };
         assert_eq!(

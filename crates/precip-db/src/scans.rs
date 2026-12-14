@@ -5,12 +5,14 @@ use crate::query::{Bound, RowExt};
 use crate::schema::{
     RelationshipVersions, ResourceVersions, ScanTargets, Scans,
 };
+use crate::workloads::GroupStats;
 use crate::{DbError, Store};
 use precip_types::scan::{Relationship, Resource, TargetStatus};
-use precip_types::{Provider, ResourceMap, Scan};
+use precip_types::{GroupingConfig, Provider, ResourceMap, Scan};
 use sea_query::{Expr, ExprTrait, Func, OnConflict, Order, Query};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
+use sqlx::sqlite::SqliteConnection;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -82,12 +84,41 @@ pub(crate) struct Current {
 }
 
 impl Store {
-    /// Record a scan. Inserts the scan row, upserts resource and
-    /// relationship versions of the scan's provider, carries the other
-    /// providers' live rows forward, and returns what changed.
-    pub async fn record_scan(&self, scan: &Scan) -> Result<ScanStats, DbError> {
+    /// Record a scan and group it into workloads, as one step: either
+    /// both are stored or neither is. No reader sees a scan whose
+    /// resources have no placement yet, which sizing would otherwise
+    /// take for an estate with no instances.
+    pub async fn store_scan(
+        &self,
+        scan: &Scan,
+        cfg: &GroupingConfig,
+    ) -> Result<(ScanStats, GroupStats), DbError> {
         let mut tx = self.pool.begin().await?;
+        let stats = Self::record_scan_in(&mut tx, scan).await?;
+        let grouped = Self::group_scan_in(&mut tx, &scan.id, cfg).await?;
+        tx.commit().await?;
+        Ok((stats, grouped))
+    }
 
+    /// Record a scan without grouping it, for tests of recording alone.
+    #[cfg(test)]
+    pub(crate) async fn record_scan(
+        &self,
+        scan: &Scan,
+    ) -> Result<ScanStats, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let stats = Self::record_scan_in(&mut tx, scan).await?;
+        tx.commit().await?;
+        Ok(stats)
+    }
+
+    /// Insert the scan row, upsert resource and relationship versions of
+    /// the scan's provider, carry the other providers' live rows forward,
+    /// and return what changed.
+    async fn record_scan_in(
+        tx: &mut SqliteConnection,
+        scan: &Scan,
+    ) -> Result<ScanStats, DbError> {
         (Query::insert()
             .into_table(Scans::Table)
             .columns([
@@ -396,7 +427,6 @@ impl Store {
             query.execute(&mut *tx).await?;
         }
 
-        tx.commit().await?;
         Ok(stats)
     }
 
@@ -603,6 +633,14 @@ impl Store {
         &self,
         seq: i64,
     ) -> Result<ResourceMap, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::live_resources_in(&mut conn, seq).await
+    }
+
+    pub(crate) async fn live_resources_in(
+        conn: &mut SqliteConnection,
+        seq: i64,
+    ) -> Result<ResourceMap, DbError> {
         let rows = (Query::select()
             .columns([
                 ResourceVersions::Arn,
@@ -616,7 +654,7 @@ impl Store {
             .and_where(Expr::col(ResourceVersions::FirstSeenSeq).lte(seq))
             .and_where(Expr::col(ResourceVersions::LastSeenSeq).gte(seq)))
         .bound()
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         let mut resources = ResourceMap::new();
         for row in rows {
@@ -648,6 +686,14 @@ impl Store {
         &self,
         seq: i64,
     ) -> Result<BTreeSet<Relationship>, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::live_relationships_in(&mut conn, seq).await
+    }
+
+    pub(crate) async fn live_relationships_in(
+        conn: &mut SqliteConnection,
+        seq: i64,
+    ) -> Result<BTreeSet<Relationship>, DbError> {
         let rows = (Query::select()
             .columns([
                 RelationshipVersions::FromArn,
@@ -658,7 +704,7 @@ impl Store {
             .and_where(Expr::col(RelationshipVersions::FirstSeenSeq).lte(seq))
             .and_where(Expr::col(RelationshipVersions::LastSeenSeq).gte(seq)))
         .bound()
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         let mut relationships = BTreeSet::new();
         for row in rows {
@@ -679,12 +725,20 @@ impl Store {
     }
 
     pub(crate) async fn seq_of(&self, scan_id: &str) -> Result<i64, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::seq_of_in(&mut conn, scan_id).await
+    }
+
+    pub(crate) async fn seq_of_in(
+        conn: &mut SqliteConnection,
+        scan_id: &str,
+    ) -> Result<i64, DbError> {
         let row = (Query::select()
             .column(Scans::Seq)
             .from(Scans::Table)
             .and_where(Expr::col(Scans::Id).eq(scan_id)))
         .bound()
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         Ok(row.try_get("seq")?)
     }

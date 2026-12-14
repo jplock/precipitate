@@ -55,6 +55,8 @@ pub enum DbError {
     Invalid(String),
     #[error(transparent)]
     DuplicateArn(#[from] precip_types::DuplicateArn),
+    #[error(transparent)]
+    Unplaced(#[from] precip_engine::sizing::inputs::Unplaced),
 }
 
 #[derive(Debug, Clone)]

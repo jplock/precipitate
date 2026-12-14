@@ -1446,3 +1446,53 @@ async fn a_relationship_recorded_twice_at_a_scan_is_refused() {
         )
     );
 }
+
+#[tokio::test]
+async fn a_scan_is_stored_and_grouped_together_or_not_at_all() {
+    let store = memory_store().await;
+    let cfg = GroupingConfig::default();
+    let (stats, grouped) = store
+        .store_scan(&scan("s1", 1, vec![instance(I1, "m6i.large")]), &cfg)
+        .await
+        .unwrap();
+    assert_eq!((stats.added, grouped.resources), (1, 1));
+    assert_eq!(store.members("s1").await.unwrap().len(), 1);
+
+    // With nowhere to put placements, grouping fails and takes the
+    // scan's own rows back with it.
+    sqlx::query("DROP TABLE workload_members")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let failed = store
+        .store_scan(&scan("s2", 2, vec![instance(I2, "t3.micro")]), &cfg)
+        .await;
+    assert!(failed.is_err());
+    let scans = store.list_scans().await.unwrap();
+    assert_eq!(
+        scans.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["s1"],
+        "the scan that could not be grouped was not stored"
+    );
+    assert!(store.live_resources(1).await.unwrap().get(I2).is_none());
+}
+
+#[tokio::test]
+async fn sizing_refuses_a_scan_with_an_unplaced_instance() {
+    let store = memory_store().await;
+    let profile = BuiltinProfile::Gen1.profile().unwrap();
+    store
+        .record_scan(&scan("s1", 1, vec![instance(I1, "m6i.large")]))
+        .await
+        .unwrap();
+    let err = store.sized_instances("s1", &profile).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "instance {I1} has no workload; group the scan before sizing it"
+        )
+    );
+
+    store.group_scan("s1", &GroupingConfig::default()).await.unwrap();
+    assert!(store.sized_instances("s1", &profile).await.is_ok());
+}
