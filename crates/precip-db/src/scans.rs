@@ -7,11 +7,12 @@ use crate::schema::{
 };
 use crate::{DbError, Store};
 use precip_types::scan::{Relationship, Resource, TargetStatus};
-use precip_types::{Provider, Scan};
+use precip_types::{Provider, ResourceMap, Scan};
 use sea_query::{Expr, ExprTrait, Func, OnConflict, Order, Query};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What recording a scan changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,6 +26,9 @@ pub struct ScanStats {
     pub unchanged: usize,
     /// Resources seen before, absent in the previous scan, back now.
     pub reappeared: usize,
+    /// Resources left out because another, different resource in the same
+    /// scan had their ARN. Each is missing from grouping and sizing.
+    pub conflicts: usize,
 }
 
 /// One row of `scans`.
@@ -202,28 +206,42 @@ impl Store {
         }
 
         // The same ARN can arrive more than once in one scan: instance
-        // type rows carry no account, so every account reports them. First
-        // occurrence wins.
-        let mut seen = std::collections::HashSet::new();
-        let mut duplicates = 0usize;
-        let resources: Vec<&Resource> = scan
-            .resources
-            .iter()
-            .filter(|r| {
-                let fresh = seen.insert(r.arn.as_str());
-                if !fresh {
-                    duplicates += 1;
-                    tracing::debug!(arn = %r.arn, "duplicate resource in scan");
+        // type rows carry no account, so every account reports them. An
+        // identical repeat is the same resource and is folded. A repeat
+        // that differs is two resources under one ARN: the first is kept,
+        // and the other is counted, because it is missing from everything
+        // computed from this scan.
+        let mut stats = ScanStats { seq, ..Default::default() };
+        let mut resources: BTreeMap<&str, &Resource> = BTreeMap::new();
+        let mut repeats = 0usize;
+        for r in &scan.resources {
+            match resources.entry(r.arn.as_str()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(r);
                 }
-                fresh
-            })
-            .collect();
-        if duplicates > 0 {
-            tracing::debug!(duplicates, "duplicate ARNs dropped");
+                Entry::Occupied(kept) if *kept.get() == r => {
+                    repeats += 1;
+                }
+                Entry::Occupied(_) => {
+                    stats.conflicts += 1;
+                    tracing::debug!(
+                        arn = %r.arn,
+                        "a different resource with this ARN is already in the scan"
+                    );
+                }
+            }
+        }
+        if repeats > 0 {
+            tracing::debug!(repeats, "identical repeats of an ARN folded");
+        }
+        if stats.conflicts > 0 {
+            tracing::warn!(
+                conflicts = stats.conflicts,
+                "resources left out: another resource in the scan has their ARN"
+            );
         }
 
-        let mut stats = ScanStats { seq, ..Default::default() };
-        for r in resources {
+        for r in resources.into_values() {
             let body = r.body.to_value()?;
             let hash = content_hash(&r.tags, &body)?;
             let next_version = match current.get(r.arn.as_str()) {
@@ -578,11 +596,13 @@ impl Store {
             .collect()
     }
 
-    /// Resources present at scan `seq`.
+    /// Resources present at scan `seq`, each ARN once. Two versions of one
+    /// ARN present at the same scan would be counted twice by everything
+    /// downstream, so that is an error.
     pub(crate) async fn live_resources(
         &self,
         seq: i64,
-    ) -> Result<Vec<Resource>, DbError> {
+    ) -> Result<ResourceMap, DbError> {
         let rows = (Query::select()
             .columns([
                 ResourceVersions::Arn,
@@ -598,29 +618,36 @@ impl Store {
         .bound()
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter()
-            .map(|row| {
-                let tags: String = row.try_get("tags")?;
-                let body: String = row.try_get("body")?;
-                Ok(Resource {
-                    arn: row.parsed("arn")?,
-                    account_id: row.parsed("account_id")?,
-                    region: row.parsed("region")?,
-                    tags: serde_json::from_str(&tags)?,
-                    body: precip_types::Body::from_value(
-                        row.parsed("kind")?,
-                        serde_json::from_str(&body)?,
-                    )?,
-                })
-            })
-            .collect()
+        let mut resources = ResourceMap::new();
+        for row in rows {
+            let tags: String = row.try_get("tags")?;
+            let body: String = row.try_get("body")?;
+            let resource = Resource {
+                arn: row.parsed("arn")?,
+                account_id: row.parsed("account_id")?,
+                region: row.parsed("region")?,
+                tags: serde_json::from_str(&tags)?,
+                body: precip_types::Body::from_value(
+                    row.parsed("kind")?,
+                    serde_json::from_str(&body)?,
+                )?,
+            };
+            resources.insert_unique(resource).map_err(|e| {
+                DbError::Invalid(format!(
+                    "resource {} has more than one version at scan #{seq}",
+                    e.new_item().arn
+                ))
+            })?;
+        }
+        Ok(resources)
     }
 
-    /// Relationships present at scan `seq`.
+    /// Relationships present at scan `seq`, each edge once. A repeated
+    /// edge would, for one, count a volume twice in its instance's disk.
     pub(crate) async fn live_relationships(
         &self,
         seq: i64,
-    ) -> Result<Vec<Relationship>, DbError> {
+    ) -> Result<BTreeSet<Relationship>, DbError> {
         let rows = (Query::select()
             .columns([
                 RelationshipVersions::FromArn,
@@ -633,16 +660,22 @@ impl Store {
         .bound()
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter()
-            .map(|row| {
-                let edge: String = row.try_get("edge")?;
-                Ok(Relationship {
-                    from_arn: row.parsed("from_arn")?,
-                    edge: edge.parse()?,
-                    to_arn: row.parsed("to_arn")?,
-                })
-            })
-            .collect()
+        let mut relationships = BTreeSet::new();
+        for row in rows {
+            let edge: String = row.try_get("edge")?;
+            let rel = Relationship {
+                from_arn: row.parsed("from_arn")?,
+                edge: edge.parse()?,
+                to_arn: row.parsed("to_arn")?,
+            };
+            if let Some(repeat) = relationships.replace(rel) {
+                return Err(DbError::Invalid(format!(
+                    "relationship {} {} {} is recorded twice at scan #{seq}",
+                    repeat.from_arn, repeat.edge, repeat.to_arn
+                )));
+            }
+        }
+        Ok(relationships)
     }
 
     pub(crate) async fn seq_of(&self, scan_id: &str) -> Result<i64, DbError> {

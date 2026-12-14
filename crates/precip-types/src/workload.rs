@@ -1,7 +1,9 @@
 //! Workloads group resources into the unit that gets a disposition and a
 //! size. A workload spans environments, accounts and regions.
 
+use crate::scan::DuplicateArn;
 use crate::{Arn, EnvName, PairKey, WorkloadName};
+use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -91,6 +93,30 @@ pub struct WorkloadMember {
     #[serde(flatten)]
     pub pair: PairKey,
     pub signal: GroupingSignal,
+}
+
+impl IdOrdItem for WorkloadMember {
+    type Key<'a> = &'a str;
+
+    fn key(&self) -> Self::Key<'_> {
+        self.arn.as_str()
+    }
+
+    id_upcast!();
+}
+
+/// Placements keyed by ARN, in ARN order. A resource is placed once, so
+/// it belongs to exactly one workload and environment.
+pub type MemberMap = IdOrdMap<WorkloadMember>;
+
+/// Key `members` by ARN, refusing a resource that is placed twice.
+pub fn member_map(
+    members: impl IntoIterator<Item = WorkloadMember>,
+) -> Result<MemberMap, DuplicateArn> {
+    MemberMap::from_iter_unique(members).map_err(|e| DuplicateArn {
+        what: "placement of",
+        arn: e.new_item().arn.clone(),
+    })
 }
 
 /// Tag keys and name tokens the grouping looks at.

@@ -235,6 +235,7 @@ pub(crate) async fn scan_and_store(
         changed = stats.changed,
         unchanged = stats.unchanged,
         reappeared = stats.reappeared,
+        arn_conflicts = stats.conflicts,
         grouped = grouped.resources,
         unassigned = grouped.unassigned,
         workloads = grouped.workloads,

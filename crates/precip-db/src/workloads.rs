@@ -11,7 +11,8 @@ use crate::{DbError, Store};
 use precip_engine::sizing::inputs::{self, SizedInstance};
 use precip_engine::{group, terraform};
 use precip_types::{
-    Arn, Disposition, GroupingConfig, PairKey, WorkloadMember, WorkloadName,
+    Arn, Disposition, GroupingConfig, MemberMap, PairKey, ResourceKind,
+    WorkloadMember, WorkloadName, member_map,
 };
 use sea_query::{
     Expr, ExprTrait, Func, IntoColumnRef, OnConflict, Order, Query,
@@ -158,7 +159,7 @@ impl Store {
                 aliases: &aliases,
             },
             cfg,
-        );
+        )?;
 
         let default = self.default_disposition().await?.as_str();
         let mut tx = self.pool.begin().await?;
@@ -310,11 +311,8 @@ impl Store {
         Ok(())
     }
 
-    /// Every placed resource of a scan.
-    pub async fn members(
-        &self,
-        scan_id: &str,
-    ) -> Result<Vec<WorkloadMember>, DbError> {
+    /// Every placed resource of a scan, each once.
+    pub async fn members(&self, scan_id: &str) -> Result<MemberMap, DbError> {
         let rows = (Query::select()
             .columns([
                 WorkloadMembers::Arn,
@@ -323,14 +321,12 @@ impl Store {
                 WorkloadMembers::Signal,
             ])
             .from(WorkloadMembers::Table)
-            .and_where(Expr::col(WorkloadMembers::ScanId).eq(scan_id))
-            .order_by(WorkloadMembers::Workload, Order::Asc)
-            .order_by(WorkloadMembers::Environment, Order::Asc)
-            .order_by(WorkloadMembers::Arn, Order::Asc))
+            .and_where(Expr::col(WorkloadMembers::ScanId).eq(scan_id)))
         .bound()
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter()
+        let members = rows
+            .into_iter()
             .map(|row| {
                 let signal: String = row.try_get("signal")?;
                 Ok(WorkloadMember {
@@ -342,7 +338,8 @@ impl Store {
                     signal: signal.parse()?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, DbError>>()?;
+        Ok(member_map(members)?)
     }
 
     /// Set the disposition of one workload and environment pair. Every
@@ -723,6 +720,21 @@ impl Store {
         let relationships = self.live_relationships(seq).await?;
         let members = self.members(scan_id).await?;
         let dispositions = self.pair_dispositions().await?;
+        // An instance with no placement is in no pair, so sizing leaves it
+        // out. Grouping places every instance, so this means the scan was
+        // stored and not grouped.
+        let unplaced = resources
+            .iter()
+            .filter(|r| r.kind() == ResourceKind::Instance)
+            .filter(|r| !members.contains_key(r.arn.as_str()))
+            .count();
+        if unplaced > 0 {
+            tracing::warn!(
+                scan = scan_id,
+                unplaced,
+                "instances with no workload are left out of sizing; group the scan"
+            );
+        }
         Ok(inputs::sized_instances(
             &resources,
             &relationships,

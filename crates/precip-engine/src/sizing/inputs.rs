@@ -2,13 +2,13 @@
 //! and placements of one scan.
 
 use crate::sizing::{Fit, Instance};
-use precip_types::scan::{Edge, Relationship, Resource};
+use precip_types::scan::{Edge, Relationship};
 use precip_types::{
-    AccountId, Arn, Body, Disposition, PairKey, Profile, Region,
-    WorkloadMember, body,
+    AccountId, Arn, Body, Disposition, MemberMap, PairKey, Profile, Region,
+    ResourceMap, body,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 /// An instance's CPU architecture, as AWS reports it and the Azure
@@ -281,17 +281,12 @@ impl From<&SizedInstance> for Instance {
 /// Instances in pairs with a sized disposition, with their type and
 /// volume data resolved and fit assessed against `profile`.
 pub fn sized_instances(
-    resources: &[Resource],
-    relationships: &[Relationship],
-    members: &[WorkloadMember],
+    resources: &ResourceMap,
+    relationships: &BTreeSet<Relationship>,
+    members: &MemberMap,
     dispositions: &BTreeMap<PairKey, Disposition>,
     profile: &Profile,
 ) -> Vec<SizedInstance> {
-    let by_arn: HashMap<&str, &Resource> =
-        resources.iter().map(|r| (r.arn.as_str(), r)).collect();
-    let placement: HashMap<&str, &WorkloadMember> =
-        members.iter().map(|m| (m.arn.as_str(), m)).collect();
-
     // Instance types by (region, name).
     let mut types: HashMap<(&str, &str), &body::InstanceType> = HashMap::new();
     for r in resources {
@@ -304,7 +299,7 @@ pub fn sized_instances(
     let mut volumes: HashMap<&str, Vec<&body::Volume>> = HashMap::new();
     for rel in relationships.iter().filter(|r| r.edge == Edge::AttachedTo) {
         if let Some(Body::Volume(v)) =
-            by_arn.get(rel.from_arn.as_str()).map(|r| &r.body)
+            resources.get(rel.from_arn.as_str()).map(|r| &r.body)
         {
             volumes.entry(rel.to_arn.as_str()).or_default().push(v);
         }
@@ -313,7 +308,7 @@ pub fn sized_instances(
     let mut out = Vec::new();
     for r in resources {
         let Body::Instance(inst) = &r.body else { continue };
-        let Some(m) = placement.get(r.arn.as_str()) else { continue };
+        let Some(m) = members.get(r.arn.as_str()) else { continue };
         let Some(disposition) =
             dispositions.get(&m.pair).copied().filter(|d| d.is_sized())
         else {
@@ -640,8 +635,11 @@ mod tests {
     /// more than one architecture says nothing.
     #[test]
     fn an_instance_without_an_architecture_takes_its_types() {
+        use precip_types::scan::Resource;
         use precip_types::scan::ResourceKind;
-        use precip_types::{EnvName, GroupingSignal, WorkloadName};
+        use precip_types::{
+            EnvName, GroupingSignal, WorkloadMember, WorkloadName,
+        };
         let res =
             |arn: &str, kind: ResourceKind, body: serde_json::Value| Resource {
                 arn: arn.into(),
@@ -655,7 +653,7 @@ mod tests {
             environment: EnvName::from("prod"),
         };
         let sized = |arches: serde_json::Value| {
-            let resources = [
+            let resources = precip_types::resource_map([
                 res(
                     "vm",
                     ResourceKind::Instance,
@@ -668,16 +666,24 @@ mod tests {
                         "name": "D4ps", "vcpus": 4, "memory_mib": 16384, "architectures": arches,
                     }),
                 ),
-            ];
-            let members = [WorkloadMember {
+            ])
+            .unwrap();
+            let members = precip_types::member_map([WorkloadMember {
                 arn: "vm".into(),
                 pair: pair.clone(),
                 signal: GroupingSignal::Tag,
-            }];
+            }])
+            .unwrap();
             let dispositions =
                 BTreeMap::from([(pair.clone(), Disposition::Rehost)]);
-            sized_instances(&resources, &[], &members, &dispositions, &gen1())
-                .remove(0)
+            sized_instances(
+                &resources,
+                &BTreeSet::new(),
+                &members,
+                &dispositions,
+                &gen1(),
+            )
+            .remove(0)
         };
         assert_eq!(
             sized(serde_json::json!(["arm64"])).architecture,

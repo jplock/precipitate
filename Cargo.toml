@@ -62,6 +62,7 @@ google-cloud-auth = { version = "=1.19.0", default-features = false }
 hcl-rs = { version = "=0.20.0", default-features = false }
 hex = { version = "=0.4.3", default-features = false }
 http = { version = "=1.6.0", default-features = false }
+iddqd = { version = "=0.5.4", default-features = false }
 base64 = { version = "=0.23.1", default-features = false }
 camino = { version = "=1.2.6", default-features = false }
 jiff = { version = "=1.1.0", default-features = false }

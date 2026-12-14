@@ -53,6 +53,8 @@ pub enum DbError {
     Weekdays(#[from] UnknownWeekday),
     #[error("{0}")]
     Invalid(String),
+    #[error(transparent)]
+    DuplicateArn(#[from] precip_types::DuplicateArn),
 }
 
 #[derive(Debug, Clone)]

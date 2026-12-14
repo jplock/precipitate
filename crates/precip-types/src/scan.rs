@@ -2,6 +2,7 @@
 
 use crate::body::Body;
 use crate::{AccountId, Arn, Region};
+use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -191,6 +192,39 @@ impl Resource {
     }
 }
 
+impl IdOrdItem for Resource {
+    type Key<'a> = &'a str;
+
+    fn key(&self) -> Self::Key<'_> {
+        self.arn.as_str()
+    }
+
+    id_upcast!();
+}
+
+/// Resources keyed by ARN, in ARN order. An ARN is present once, so
+/// nothing that walks the map can count a resource twice.
+pub type ResourceMap = IdOrdMap<Resource>;
+
+/// The same ARN was given twice where each may appear once.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{what} {arn} appears more than once")]
+pub struct DuplicateArn {
+    /// What the ARN names: a resource, or a placement.
+    pub what: &'static str,
+    pub arn: Arn,
+}
+
+/// Key `resources` by ARN, refusing an ARN that appears twice.
+pub fn resource_map(
+    resources: impl IntoIterator<Item = Resource>,
+) -> Result<ResourceMap, DuplicateArn> {
+    ResourceMap::from_iter_unique(resources).map_err(|e| DuplicateArn {
+        what: "resource",
+        arn: e.new_item().arn.clone(),
+    })
+}
+
 crate::named_enum! {
 pub enum Edge {
     AttachedTo = "attached_to",
@@ -203,7 +237,11 @@ pub enum Edge {
 }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One edge between two resources. Ordered and comparable so a set of
+/// them holds each edge once.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct Relationship {
     pub from_arn: Arn,
     pub edge: Edge,
@@ -227,6 +265,17 @@ mod tests {
             .into(),
             body,
         }
+    }
+
+    #[test]
+    fn an_arn_appears_once_in_a_resource_map() {
+        let r = resource(Body::Network(body::Network::default()));
+        let map = resource_map([r.clone()]).expect("one resource");
+        assert_eq!(map.get("arn:x"), Some(&r));
+        assert_eq!(
+            resource_map([r.clone(), r]).unwrap_err().to_string(),
+            "resource arn:x appears more than once"
+        );
     }
 
     #[test]

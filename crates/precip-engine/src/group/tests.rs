@@ -55,10 +55,23 @@ fn run_with(
     overrides: &BTreeMap<Arn, PairKey>,
     aliases: &BTreeMap<WorkloadName, WorkloadName>,
 ) -> Vec<WorkloadMember> {
-    group(
-        &Input { resources, relationships, overrides, aliases },
+    let resources = precip_types::resource_map(resources.iter().cloned())
+        .expect("fixture ARNs are unique");
+    let relationships = relationships.iter().cloned().collect();
+    let mut members: Vec<WorkloadMember> = group(
+        &Input {
+            resources: &resources,
+            relationships: &relationships,
+            overrides,
+            aliases,
+        },
         &GroupingConfig::default(),
     )
+    .expect("each resource is placed once")
+    .into_iter()
+    .collect();
+    members.sort_by(|a, b| (&a.pair, &a.arn).cmp(&(&b.pair, &b.arn)));
+    members
 }
 
 fn find<'a>(m: &'a [WorkloadMember], arn: &str) -> &'a WorkloadMember {

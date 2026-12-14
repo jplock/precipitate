@@ -8,6 +8,7 @@ repository.workspace = true
 description = "Domain types shared across precip crates"
 
 [dependencies]
+iddqd = { workspace = true, features = ["std"] }
 jiff = { workspace = true, features = ["std", "serde"] }
 serde = { workspace = true, features = ["std", "derive"] }
 serde_json = { workspace = true, features = ["std"] }
