@@ -7,7 +7,7 @@ pub mod profiles;
 use inputs::SizedInstance;
 use precip_types::{Arn, Disposition, PairKey, Profile};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 precip_types::named_enum! {
     /// Whether an instance can run on Oxide as-is.
@@ -35,7 +35,7 @@ pub struct Assumptions {
     pub growth_factor: f64,
     /// Share of sled capacity the packer may fill. RFD 70 default is 0.75.
     pub threshold: f64,
-    /// Extra sleds per rack for failure and maintenance. 1 means N+1.
+    /// Spare sleds in every rack for failure and maintenance. 1 means N+1.
     pub headroom: u32,
 }
 
@@ -58,14 +58,78 @@ pub struct Sizing {
     pub compute_sleds: u32,
     pub storage_sleds: u32,
     pub bound: Bound,
+    /// Sleds the packed instances need: the larger of the compute and
+    /// storage counts, before any spare.
+    pub demand_sleds: u32,
+    /// Spare sleds added on top: the headroom in every rack.
+    pub headroom_sleds: u32,
+    /// Sleds to buy: demand plus headroom.
     pub sleds: u32,
     pub racks: u32,
-    pub spare_sleds: u32,
+    /// Rack positions left without a sled. Not spare capacity.
+    pub empty_slots: u32,
     /// Instances whose workload disposition is not sized.
     pub not_sized: Vec<Arn>,
-    /// Instances in scope whose fit is "cannot move".
+    /// Instances in scope whose fit is "cannot move". Not in the count.
     pub excluded: Vec<Arn>,
+    /// Instances in scope with no known vCPU or memory. Not in the count,
+    /// so the count is a lower bound while this is not empty.
+    pub unknown_size: Vec<Arn>,
+    /// Instances in scope that can move but are larger than one sled's
+    /// usable capacity at this threshold and growth. Not in the count.
+    pub oversized: Vec<Arn>,
     pub sled_capacity: SledCapacity,
+}
+
+/// What sizing did with one instance.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Packed onto a sled, so it is in the count.
+    Packed,
+    /// Its workload's disposition is not sized.
+    NotSized,
+    CannotMove,
+    /// No known vCPU or memory.
+    NoKnownSize,
+    /// Larger than one sled's usable capacity.
+    TooLarge,
+}
+
+impl Outcome {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Packed => "packed",
+            Self::NotSized => "not_sized",
+            Self::CannotMove => "cannot_move",
+            Self::NoKnownSize => "no_known_size",
+            Self::TooLarge => "too_large",
+        }
+    }
+}
+
+/// Each instance's outcome, by ARN, for looking many of them up.
+pub struct Outcomes<'a> {
+    not_sized: BTreeSet<&'a Arn>,
+    excluded: BTreeSet<&'a Arn>,
+    unknown_size: BTreeSet<&'a Arn>,
+    oversized: BTreeSet<&'a Arn>,
+}
+
+impl Outcomes<'_> {
+    /// The outcome of an instance that was given to the sizing.
+    pub fn of(&self, arn: &Arn) -> Outcome {
+        if self.not_sized.contains(arn) {
+            Outcome::NotSized
+        } else if self.excluded.contains(arn) {
+            Outcome::CannotMove
+        } else if self.unknown_size.contains(arn) {
+            Outcome::NoKnownSize
+        } else if self.oversized.contains(arn) {
+            Outcome::TooLarge
+        } else {
+            Outcome::Packed
+        }
+    }
 }
 
 /// Usable capacity of one sled after the threshold is applied.
@@ -155,6 +219,8 @@ impl Sizing {
 
         let mut not_sized = Vec::new();
         let mut excluded = Vec::new();
+        let mut unknown_size = Vec::new();
+        let mut oversized = Vec::new();
         let mut demands = Vec::new();
         let mut total_disk_gib = 0.0;
         for i in instances {
@@ -166,11 +232,21 @@ impl Sizing {
                 vcpus: f64::from(i.vcpus) * a.growth_factor,
                 memory_gib: i.memory_gib as f64 * a.growth_factor,
             };
-            // An instance that does not fit an empty sled cannot be placed
-            // anywhere; treat it like any other "cannot move" instance
-            // rather than opening a sled it would overflow.
-            if i.fit == Fit::CannotMove || !cap.holds(demand) {
+            if i.fit == Fit::CannotMove {
                 excluded.push(i.arn.clone());
+                continue;
+            }
+            // Without a size the instance would pack as nothing and take
+            // no room. Keep it out and say so, rather than count it as 0.
+            if i.vcpus == 0 || i.memory_gib == 0 {
+                unknown_size.push(i.arn.clone());
+                continue;
+            }
+            // An instance that does not fit an empty sled cannot be placed
+            // anywhere; keep it out rather than open a sled it would
+            // overflow.
+            if !cap.holds(demand) {
+                oversized.push(i.arn.clone());
                 continue;
             }
             demands.push(demand);
@@ -188,38 +264,93 @@ impl Sizing {
             (storage_demand_tib / cap.disk_tib).ceil() as u32
         };
 
-        let (bound, mut sleds) = if storage_sleds > compute_sleds {
+        let (bound, demand_sleds) = if storage_sleds > compute_sleds {
             (Bound::Storage, storage_sleds)
         } else {
             (Bound::Compute, compute_sleds)
         };
 
-        let racks_before_headroom =
-            sleds.div_ceil(profile.sleds_per_rack).max(1);
-        sleds += a.headroom * racks_before_headroom;
-        let racks = sleds.div_ceil(profile.sleds_per_rack);
-        let spare_sleds = racks * profile.sleds_per_rack - sleds;
+        // Every rack keeps its headroom, so a rack takes that many fewer
+        // sleds of demand. A rack with no room left for demand is not a
+        // rack that can be bought; fall back to the count that fits.
+        let per_rack = profile.sleds_per_rack;
+        let for_demand = per_rack.saturating_sub(a.headroom).max(1);
+        let racks_for_demand = demand_sleds.div_ceil(for_demand).max(1);
+        let headroom_sleds = a.headroom.saturating_mul(racks_for_demand);
+        let sleds = demand_sleds.saturating_add(headroom_sleds);
+        let racks = racks_for_demand.max(sleds.div_ceil(per_rack));
+        let empty_slots = racks.saturating_mul(per_rack).saturating_sub(sleds);
 
         Self {
             compute_sleds,
             storage_sleds,
             bound,
+            demand_sleds,
+            headroom_sleds,
             sleds,
             racks,
-            spare_sleds,
+            empty_slots,
             not_sized,
             excluded,
+            unknown_size,
+            oversized,
             sled_capacity: cap,
+        }
+    }
+
+    /// The purchase in one line, in the same words wherever it is shown.
+    pub fn headline(&self) -> String {
+        let plural = |n: u32| if n == 1 { "" } else { "s" };
+        format!(
+            "demand {} sled{} + {} spare = {} sled{} in {} rack{} ({} empty rack position{})",
+            self.demand_sleds,
+            plural(self.demand_sleds),
+            self.headroom_sleds,
+            self.sleds,
+            plural(self.sleds),
+            self.racks,
+            plural(self.racks),
+            self.empty_slots,
+            plural(self.empty_slots),
+        )
+    }
+
+    /// Which of compute and storage set the demand, in words.
+    pub fn bound_text(&self) -> &'static str {
+        match self.bound {
+            Bound::Compute => "compute sets the count",
+            Bound::Storage => "storage sets the count",
+        }
+    }
+
+    /// Whether every instance in scope that can move is in the count.
+    /// When it is not, the count is a lower bound.
+    pub fn is_complete(&self) -> bool {
+        self.unknown_size.is_empty() && self.oversized.is_empty()
+    }
+
+    /// The outcomes of the instances this was sized from.
+    pub fn outcomes(&self) -> Outcomes<'_> {
+        Outcomes {
+            not_sized: self.not_sized.iter().collect(),
+            excluded: self.excluded.iter().collect(),
+            unknown_size: self.unknown_size.iter().collect(),
+            oversized: self.oversized.iter().collect(),
         }
     }
 }
 
-/// Demand per workload and environment, for the sizing table.
+/// Demand per workload and environment, for the sizing table. The vCPU,
+/// memory and disk are those of the packed instances only, before growth,
+/// so the rows add up to what the sleds were counted from.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkloadDemand {
     #[serde(flatten)]
     pub pair: PairKey,
+    /// Every instance of the pair, packed or not.
     pub instances: usize,
+    /// Instances packed onto sleds.
+    pub packed: usize,
     pub vcpus: u64,
     pub memory_gib: u64,
     pub disk_gib: u64,
@@ -234,6 +365,7 @@ impl WorkloadDemand {
         Self {
             pair,
             instances: 0,
+            packed: 0,
             vcpus: 0,
             memory_gib: 0,
             disk_gib: 0,
@@ -243,11 +375,14 @@ impl WorkloadDemand {
         }
     }
 
-    fn add(&mut self, i: &SizedInstance) {
+    fn add(&mut self, i: &SizedInstance, outcome: Outcome) {
         self.instances += 1;
-        self.vcpus += u64::from(i.vcpus);
-        self.memory_gib += i.memory_gib;
-        self.disk_gib += i.disk_gib;
+        if outcome == Outcome::Packed {
+            self.packed += 1;
+            self.vcpus += u64::from(i.vcpus);
+            self.memory_gib += i.memory_gib;
+            self.disk_gib += i.disk_gib;
+        }
         match i.fit {
             Fit::CleanFit => self.clean += 1,
             Fit::NeedsRemediation => self.remediate += 1,
@@ -255,13 +390,15 @@ impl WorkloadDemand {
         }
     }
 
-    /// One row per pair, in pair order.
-    pub fn by_pair(instances: &[SizedInstance]) -> Vec<Self> {
+    /// One row per pair, in pair order, for the instances `result` was
+    /// sized from.
+    pub fn by_pair(instances: &[SizedInstance], result: &Sizing) -> Vec<Self> {
+        let outcomes = result.outcomes();
         let mut map: BTreeMap<PairKey, Self> = BTreeMap::new();
         for i in instances {
             map.entry(i.pair.clone())
                 .or_insert_with(|| Self::new(i.pair.clone()))
-                .add(i);
+                .add(i, outcomes.of(&i.arn));
         }
         map.into_values().collect()
     }
@@ -312,6 +449,7 @@ mod tests {
         assert_eq!(s.compute_sleds, 0);
         assert_eq!(s.sleds, 1);
         assert_eq!(s.racks, 1);
+        assert!(s.is_complete());
     }
 
     #[test]
@@ -379,10 +517,70 @@ mod tests {
     }
 
     #[test]
-    fn instance_larger_than_a_sled_is_excluded_not_packed() {
-        let fleet = vec![inst("huge", 8, 1000, 0)];
+    fn instance_larger_than_a_sled_is_named_not_packed() {
+        let fleet = vec![inst("huge", 8, 800, 0)];
         let s = Sizing::new(&gen1(), &fleet, &Assumptions::default());
-        assert_eq!(s.excluded, vec![Arn::from("huge")]);
+        assert_eq!(s.oversized, vec![Arn::from("huge")]);
+        assert!(s.excluded.is_empty(), "it can move; it is only too large");
         assert_eq!(s.compute_sleds, 0);
+        assert!(!s.is_complete());
+        assert_eq!(s.outcomes().of(&Arn::from("huge")), Outcome::TooLarge);
+    }
+
+    #[test]
+    fn an_instance_with_no_known_size_is_named_not_packed_as_nothing() {
+        let fleet = vec![inst("mystery", 0, 0, 500), inst("ok", 4, 16, 100)];
+        let s = Sizing::new(&gen1(), &fleet, &Assumptions::default());
+        assert_eq!(s.unknown_size, vec![Arn::from("mystery")]);
+        assert_eq!(s.compute_sleds, 1);
+        assert!(!s.is_complete(), "the count is a lower bound");
+        assert_eq!(
+            s.outcomes().of(&Arn::from("mystery")),
+            Outcome::NoKnownSize
+        );
+        assert_eq!(s.outcomes().of(&Arn::from("ok")), Outcome::Packed);
+    }
+
+    /// Instances that fill one sled each: 80 vCPU of the 96 usable.
+    fn sled_fillers(n: u32) -> Vec<Instance> {
+        (0..n).map(|i| inst(&format!("f{i:03}"), 80, 64, 0)).collect()
+    }
+
+    #[test]
+    fn every_rack_keeps_its_headroom() {
+        // gen1 racks hold 32 sleds. 31 sleds of demand and one spare fill
+        // one rack exactly.
+        let s =
+            Sizing::new(&gen1(), &sled_fillers(31), &Assumptions::default());
+        assert_eq!(
+            (s.demand_sleds, s.headroom_sleds, s.sleds, s.racks, s.empty_slots),
+            (31, 1, 32, 1, 0)
+        );
+        // 32 sleds of demand leave the first rack no spare, so there are 2
+        // racks and each has one.
+        let s =
+            Sizing::new(&gen1(), &sled_fillers(32), &Assumptions::default());
+        assert_eq!(
+            (s.demand_sleds, s.headroom_sleds, s.sleds, s.racks, s.empty_slots),
+            (32, 2, 34, 2, 30)
+        );
+        // 62 sleds of demand fill 2 racks with their spares; 63 need a third.
+        let s =
+            Sizing::new(&gen1(), &sled_fillers(62), &Assumptions::default());
+        assert_eq!((s.sleds, s.racks, s.empty_slots), (64, 2, 0));
+        let s =
+            Sizing::new(&gen1(), &sled_fillers(63), &Assumptions::default());
+        assert_eq!((s.headroom_sleds, s.sleds, s.racks), (3, 66, 3));
+        assert_eq!(
+            s.headline(),
+            "demand 63 sleds + 3 spare = 66 sleds in 3 racks (30 empty rack positions)"
+        );
+    }
+
+    #[test]
+    fn no_headroom_fills_racks_completely() {
+        let a = Assumptions { headroom: 0, ..Assumptions::default() };
+        let s = Sizing::new(&gen1(), &sled_fillers(32), &a);
+        assert_eq!((s.headroom_sleds, s.sleds, s.racks), (0, 32, 1));
     }
 }

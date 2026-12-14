@@ -2,13 +2,13 @@
 //! and placements of one scan.
 
 use crate::sizing::{Fit, Instance};
-use precip_types::scan::{Edge, Relationship, Resource};
+use precip_types::scan::{Edge, Relationship};
 use precip_types::{
-    AccountId, Arn, Body, Disposition, PairKey, Profile, Region,
-    WorkloadMember, body,
+    AccountId, Arn, Body, Disposition, MemberMap, PairKey, Profile, Region,
+    ResourceMap, body,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 
 /// An instance's CPU architecture, as AWS reports it and the Azure
@@ -248,6 +248,10 @@ pub struct SizedInstance {
     pub disk_gib: u64,
     pub volumes: u32,
     pub largest_volume_gib: u64,
+    /// Whether the provider reports it as not running. It is sized the
+    /// same either way.
+    #[serde(default)]
+    pub stopped: bool,
     pub fit: Fit,
     /// Why the instance needs remediation or cannot move. Empty when it
     /// fits as-is.
@@ -278,20 +282,153 @@ impl From<&SizedInstance> for Instance {
     }
 }
 
-/// Instances in pairs with a sized disposition, with their type and
-/// volume data resolved and fit assessed against `profile`.
-pub fn sized_instances(
-    resources: &[Resource],
-    relationships: &[Relationship],
-    members: &[WorkloadMember],
+/// An instance at the scan that grouping has not placed. It belongs to no
+/// pair, so sizing it would mean leaving it out of every total.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("instance {0} has no workload; group the scan before sizing it")]
+pub struct Unplaced(pub Arn);
+
+/// Instances of pairs whose disposition is not sized, added up for one
+/// disposition, so what was left out of the count can be seen.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotSized {
+    pub disposition: Disposition,
+    pub pairs: usize,
+    pub instances: usize,
+    pub vcpus: u64,
+    pub memory_gib: u64,
+    pub disk_gib: u64,
+}
+
+impl NotSized {
+    /// What was left out, in words.
+    pub fn summary(&self) -> String {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        format!(
+            "{} workload environment{}, {} instance{}, {} vCPU, {} GiB memory, {} GiB disk",
+            self.pairs,
+            plural(self.pairs),
+            self.instances,
+            plural(self.instances),
+            self.vcpus,
+            self.memory_gib,
+            self.disk_gib
+        )
+    }
+}
+
+/// What no strategy excludes and still adds nothing to the sled count:
+/// sizing packs instances and their attached disks, and nothing else.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NotCounted {
+    /// Managed services of sized pairs, such as databases, by kind.
+    pub managed_services: BTreeMap<String, usize>,
+    /// Storage allocated to the managed databases among them.
+    pub managed_database_gib: u64,
+    /// Volumes attached to no instance, in a sized pair or in none.
+    pub unattached_volumes: usize,
+    pub unattached_gib: u64,
+    /// Instance-store disks, whose sizes the scan does not record.
+    pub instance_store_disks: usize,
+    pub instance_store_instances: usize,
+    /// Attached volumes with no recorded size, counted as 0 GiB.
+    pub volumes_without_size: usize,
+}
+
+impl NotCounted {
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+
+    /// One line for each thing left out, in a fixed order.
+    pub fn lines(&self) -> Vec<String> {
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        let mut lines = Vec::new();
+        let managed: usize = self.managed_services.values().sum();
+        if managed > 0 {
+            let kinds = self
+                .managed_services
+                .iter()
+                .map(|(kind, n)| format!("{n} {}", kind.replace('_', " ")))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let storage = match self.managed_database_gib {
+                0 => String::new(),
+                gib => format!("; databases have {gib} GiB allocated"),
+            };
+            lines.push(format!(
+                "{managed} managed service{} ({kinds}){storage}",
+                plural(managed)
+            ));
+        }
+        if self.unattached_volumes > 0 {
+            lines.push(format!(
+                "{} unattached volume{}, {} GiB",
+                self.unattached_volumes,
+                plural(self.unattached_volumes),
+                self.unattached_gib
+            ));
+        }
+        if self.instance_store_disks > 0 {
+            lines.push(format!(
+                "{} instance-store disk{} on {} instance{}; the scan does not record their size",
+                self.instance_store_disks,
+                plural(self.instance_store_disks),
+                self.instance_store_instances,
+                plural(self.instance_store_instances)
+            ));
+        }
+        if self.volumes_without_size > 0 {
+            lines.push(format!(
+                "{} attached volume{} with no recorded size, counted as 0 GiB",
+                self.volumes_without_size,
+                plural(self.volumes_without_size)
+            ));
+        }
+        lines
+    }
+}
+
+/// Everything sizing works from at one scan.
+#[derive(Debug, Clone, Default)]
+pub struct SizingInputs {
+    /// Instances of pairs with a sized disposition, in pair then name
+    /// order.
+    pub instances: Vec<SizedInstance>,
+    /// Instances of the other pairs, by disposition.
+    pub not_sized: Vec<NotSized>,
+    pub not_counted: NotCounted,
+}
+
+/// Whether a provider's instance state means the instance is not running.
+/// An instance with no recorded state is taken as running.
+fn is_stopped(state: Option<&str>) -> bool {
+    state.is_some_and(|s| {
+        matches!(
+            s.to_ascii_lowercase().as_str(),
+            "stopped"
+                | "stopping"
+                | "deallocated"
+                | "deallocating"
+                | "terminated"
+                | "suspended"
+                | "suspending"
+                | "shutting-down"
+        )
+    })
+}
+
+/// The instances of one scan as sizing sees them, with their type and
+/// volume data resolved and fit assessed against `profile`, and what is
+/// left out of the count. Every instance must be placed: one that is not
+/// is an error, never a smaller total.
+pub fn sizing_inputs(
+    resources: &ResourceMap,
+    relationships: &BTreeSet<Relationship>,
+    members: &MemberMap,
     dispositions: &BTreeMap<PairKey, Disposition>,
     profile: &Profile,
-) -> Vec<SizedInstance> {
-    let by_arn: HashMap<&str, &Resource> =
-        resources.iter().map(|r| (r.arn.as_str(), r)).collect();
-    let placement: HashMap<&str, &WorkloadMember> =
-        members.iter().map(|m| (m.arn.as_str(), m)).collect();
-
+) -> Result<SizingInputs, Unplaced> {
     // Instance types by (region, name).
     let mut types: HashMap<(&str, &str), &body::InstanceType> = HashMap::new();
     for r in resources {
@@ -302,21 +439,62 @@ pub fn sized_instances(
 
     // Volumes attached to each instance.
     let mut volumes: HashMap<&str, Vec<&body::Volume>> = HashMap::new();
+    let mut attached: BTreeSet<&str> = BTreeSet::new();
     for rel in relationships.iter().filter(|r| r.edge == Edge::AttachedTo) {
-        if let Some(Body::Volume(v)) =
-            by_arn.get(rel.from_arn.as_str()).map(|r| &r.body)
+        let Some(Body::Volume(v)) =
+            resources.get(rel.from_arn.as_str()).map(|r| &r.body)
+        else {
+            continue;
+        };
+        if let Some(Body::Instance(_)) =
+            resources.get(rel.to_arn.as_str()).map(|r| &r.body)
         {
             volumes.entry(rel.to_arn.as_str()).or_default().push(v);
+            attached.insert(rel.from_arn.as_str());
         }
     }
 
+    let disposition_of = |arn: &str| {
+        members.get(arn).and_then(|m| dispositions.get(&m.pair).copied())
+    };
+
     let mut out = Vec::new();
+    let mut not_sized: BTreeMap<Disposition, (BTreeSet<&PairKey>, NotSized)> =
+        BTreeMap::new();
+    let mut not_counted = NotCounted::default();
     for r in resources {
+        if let Body::Volume(v) = &r.body
+            && !attached.contains(r.arn.as_str())
+            // Grouping places a volume through its instance, so one that
+            // is attached to nothing usually has no workload. Leave it
+            // out only when a strategy that is not sized claims it.
+            && disposition_of(r.arn.as_str()).is_none_or(|d| d.is_sized())
+        {
+            not_counted.unattached_volumes += 1;
+            not_counted.unattached_gib +=
+                v.size_gib.and_then(|g| u64::try_from(g).ok()).unwrap_or(0);
+        }
+        if let Body::ManagedService(m) = &r.body
+            && disposition_of(r.arn.as_str()).is_some_and(|d| d.is_sized())
+        {
+            *not_counted
+                .managed_services
+                .entry(m.service.as_str().to_string())
+                .or_default() += 1;
+            if let body::Service::Database {
+                allocated_storage_gib: Some(gib),
+                ..
+            } = &m.service
+            {
+                not_counted.managed_database_gib +=
+                    u64::try_from(*gib).unwrap_or(0);
+            }
+        }
         let Body::Instance(inst) = &r.body else { continue };
-        let Some(m) = placement.get(r.arn.as_str()) else { continue };
-        let Some(disposition) =
-            dispositions.get(&m.pair).copied().filter(|d| d.is_sized())
-        else {
+        let Some(m) = members.get(r.arn.as_str()) else {
+            return Err(Unplaced(r.arn.clone()));
+        };
+        let Some(disposition) = dispositions.get(&m.pair).copied() else {
             continue;
         };
         let instance_type = inst.instance_type.as_deref().unwrap_or("unknown");
@@ -335,9 +513,37 @@ pub fn sized_instances(
             .iter()
             .filter_map(|v| v.size_gib.and_then(|g| u64::try_from(g).ok()))
             .collect();
-        let disk_gib = sizes.iter().sum();
+        let disk_gib: u64 = sizes.iter().sum();
         let largest_volume_gib = sizes.iter().copied().max().unwrap_or(0);
         let volume_count = u32::try_from(vols.len()).unwrap_or(u32::MAX);
+        if !disposition.is_sized() {
+            let (pairs, total) =
+                not_sized.entry(disposition).or_insert_with(|| {
+                    (
+                        BTreeSet::new(),
+                        NotSized {
+                            disposition,
+                            pairs: 0,
+                            instances: 0,
+                            vcpus: 0,
+                            memory_gib: 0,
+                            disk_gib: 0,
+                        },
+                    )
+                });
+            pairs.insert(&m.pair);
+            total.pairs = pairs.len();
+            total.instances += 1;
+            total.vcpus += u64::from(vcpus);
+            total.memory_gib += memory_gib;
+            total.disk_gib += disk_gib;
+            continue;
+        }
+        not_counted.volumes_without_size += vols.len() - sizes.len();
+        if inst.local_disk_count > 0 {
+            not_counted.instance_store_disks += inst.local_disk_count;
+            not_counted.instance_store_instances += 1;
+        }
         // Azure VMs do not record an architecture; their size does.
         let only_type_arch =
             ty.and_then(|t| t.architectures.as_deref()).and_then(|a| match a {
@@ -388,12 +594,20 @@ pub fn sized_instances(
             disk_gib,
             volumes: volume_count,
             largest_volume_gib,
+            stopped: is_stopped(inst.state.as_deref()),
             fit,
             findings,
         });
     }
-    out.sort_by(|a, b| (&a.pair, &a.name).cmp(&(&b.pair, &b.name)));
-    out
+    // Names repeat, so the ARN settles the order.
+    out.sort_by(|a, b| {
+        (&a.pair, &a.name, &a.arn).cmp(&(&b.pair, &b.name, &b.arn))
+    });
+    Ok(SizingInputs {
+        instances: out,
+        not_sized: not_sized.into_values().map(|(_, total)| total).collect(),
+        not_counted,
+    })
 }
 
 /// What fit assessment looks at.
@@ -640,8 +854,11 @@ mod tests {
     /// more than one architecture says nothing.
     #[test]
     fn an_instance_without_an_architecture_takes_its_types() {
+        use precip_types::scan::Resource;
         use precip_types::scan::ResourceKind;
-        use precip_types::{EnvName, GroupingSignal, WorkloadName};
+        use precip_types::{
+            EnvName, GroupingSignal, WorkloadMember, WorkloadName,
+        };
         let res =
             |arn: &str, kind: ResourceKind, body: serde_json::Value| Resource {
                 arn: arn.into(),
@@ -655,7 +872,7 @@ mod tests {
             environment: EnvName::from("prod"),
         };
         let sized = |arches: serde_json::Value| {
-            let resources = [
+            let resources = precip_types::resource_map([
                 res(
                     "vm",
                     ResourceKind::Instance,
@@ -668,16 +885,26 @@ mod tests {
                         "name": "D4ps", "vcpus": 4, "memory_mib": 16384, "architectures": arches,
                     }),
                 ),
-            ];
-            let members = [WorkloadMember {
+            ])
+            .unwrap();
+            let members = precip_types::member_map([WorkloadMember {
                 arn: "vm".into(),
                 pair: pair.clone(),
                 signal: GroupingSignal::Tag,
-            }];
+            }])
+            .unwrap();
             let dispositions =
                 BTreeMap::from([(pair.clone(), Disposition::Rehost)]);
-            sized_instances(&resources, &[], &members, &dispositions, &gen1())
-                .remove(0)
+            sizing_inputs(
+                &resources,
+                &BTreeSet::new(),
+                &members,
+                &dispositions,
+                &gen1(),
+            )
+            .expect("the instance is placed")
+            .instances
+            .remove(0)
         };
         assert_eq!(
             sized(serde_json::json!(["arm64"])).architecture,
@@ -686,6 +913,156 @@ mod tests {
         assert_eq!(
             sized(serde_json::json!(["x86_64", "arm64"])).architecture,
             Architecture::Other("unknown".into())
+        );
+    }
+
+    /// What is not packed is still reported: instances under a strategy
+    /// that is not sized, and what sized workloads hold besides instances
+    /// and their attached disks.
+    #[test]
+    fn what_is_left_out_of_the_count_is_reported() {
+        use precip_types::scan::{Resource, ResourceKind};
+        use precip_types::{
+            EnvName, GroupingSignal, WorkloadMember, WorkloadName,
+        };
+        let res =
+            |arn: &str, kind: ResourceKind, body: serde_json::Value| Resource {
+                arn: arn.into(),
+                account_id: "a1".into(),
+                region: "us-east-1".into(),
+                tags: BTreeMap::new(),
+                body: Body::from_value(kind, body).unwrap(),
+            };
+        let pair = |workload: &str| PairKey {
+            workload: WorkloadName::from(workload),
+            environment: EnvName::from("prod"),
+        };
+        let instance = |arn: &str, state: &str, local: u32| {
+            res(
+                arn,
+                ResourceKind::Instance,
+                serde_json::json!({
+                    "name": arn, "instance_type": "m6i.xlarge",
+                    "architecture": "x86_64", "state": state,
+                    "local_disk_count": local,
+                }),
+            )
+        };
+        let volume = |arn: &str, size: serde_json::Value| {
+            res(
+                arn,
+                ResourceKind::Volume,
+                serde_json::json!({"size_gib": size}),
+            )
+        };
+        let resources = precip_types::resource_map([
+            res(
+                "type",
+                ResourceKind::InstanceType,
+                serde_json::json!({
+                    "name": "m6i.xlarge", "vcpus": 4, "memory_mib": 16384,
+                }),
+            ),
+            instance("shop-a", "running", 2),
+            instance("shop-b", "stopped", 0),
+            instance("old-a", "running", 0),
+            volume("vol-attached", serde_json::json!(100)),
+            volume("vol-no-size", serde_json::Value::Null),
+            volume("vol-loose", serde_json::json!(250)),
+            volume("vol-old", serde_json::json!(40)),
+            volume("vol-old-loose", serde_json::json!(999)),
+            volume("vol-nowhere", serde_json::json!(30)),
+            res(
+                "db",
+                ResourceKind::ManagedService,
+                serde_json::json!({
+                    "service": "database", "product": "rds",
+                    "allocated_storage_gib": 500,
+                }),
+            ),
+        ])
+        .unwrap();
+        let attach = |from: &str, to: &str| Relationship {
+            from_arn: from.into(),
+            edge: Edge::AttachedTo,
+            to_arn: to.into(),
+        };
+        let relationships = BTreeSet::from([
+            attach("vol-attached", "shop-a"),
+            attach("vol-no-size", "shop-a"),
+            attach("vol-old", "old-a"),
+        ]);
+        let place = |arn: &str, workload: &str| WorkloadMember {
+            arn: arn.into(),
+            pair: pair(workload),
+            signal: GroupingSignal::Tag,
+        };
+        let members = precip_types::member_map([
+            place("shop-a", "shop"),
+            place("shop-b", "shop"),
+            place("vol-attached", "shop"),
+            place("vol-no-size", "shop"),
+            place("vol-loose", "shop"),
+            place("db", "shop"),
+            place("old-a", "old"),
+            place("vol-old", "old"),
+            place("vol-old-loose", "old"),
+        ])
+        .unwrap();
+        let dispositions = BTreeMap::from([
+            (pair("shop"), Disposition::Rehost),
+            (pair("old"), Disposition::Retire),
+        ]);
+        let inputs = sizing_inputs(
+            &resources,
+            &relationships,
+            &members,
+            &dispositions,
+            &gen1(),
+        )
+        .expect("every instance is placed");
+
+        let sized: Vec<(&str, u64, bool)> = inputs
+            .instances
+            .iter()
+            .map(|i| (i.arn.as_str(), i.disk_gib, i.stopped))
+            .collect();
+        assert_eq!(sized, [("shop-a", 100, false), ("shop-b", 0, true)]);
+        assert_eq!(
+            inputs.not_sized,
+            [NotSized {
+                disposition: Disposition::Retire,
+                pairs: 1,
+                instances: 1,
+                vcpus: 4,
+                memory_gib: 16,
+                disk_gib: 40,
+            }]
+        );
+        assert_eq!(
+            inputs.not_sized[0].summary(),
+            "1 workload environment, 1 instance, 4 vCPU, 16 GiB memory, 40 GiB disk"
+        );
+        assert_eq!(
+            inputs.not_counted,
+            NotCounted {
+                managed_services: BTreeMap::from([("database".into(), 1)]),
+                managed_database_gib: 500,
+                unattached_volumes: 2,
+                unattached_gib: 280,
+                instance_store_disks: 2,
+                instance_store_instances: 1,
+                volumes_without_size: 1,
+            }
+        );
+        assert_eq!(
+            inputs.not_counted.lines(),
+            [
+                "1 managed service (1 database); databases have 500 GiB allocated",
+                "2 unattached volumes, 280 GiB",
+                "2 instance-store disks on 1 instance; the scan does not record their size",
+                "1 attached volume with no recorded size, counted as 0 GiB",
+            ]
         );
     }
 }

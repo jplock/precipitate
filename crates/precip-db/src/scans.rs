@@ -5,13 +5,16 @@ use crate::query::{Bound, RowExt};
 use crate::schema::{
     RelationshipVersions, ResourceVersions, ScanTargets, Scans,
 };
+use crate::workloads::GroupStats;
 use crate::{DbError, Store};
 use precip_types::scan::{Relationship, Resource, TargetStatus};
-use precip_types::{Provider, Scan};
+use precip_types::{GroupingConfig, Provider, ResourceMap, Scan};
 use sea_query::{Expr, ExprTrait, Func, OnConflict, Order, Query};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
-use std::collections::{BTreeMap, HashMap};
+use sqlx::sqlite::SqliteConnection;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What recording a scan changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -25,6 +28,9 @@ pub struct ScanStats {
     pub unchanged: usize,
     /// Resources seen before, absent in the previous scan, back now.
     pub reappeared: usize,
+    /// Resources left out because another, different resource in the same
+    /// scan had their ARN. Each is missing from grouping and sizing.
+    pub conflicts: usize,
 }
 
 /// One row of `scans`.
@@ -70,6 +76,13 @@ pub(crate) fn content_hash(
     Ok(hex::encode(h.finalize()))
 }
 
+/// Orders two different resources that share an ARN, so the one kept is
+/// the same whatever order a scan collected them in: by account, then
+/// region, then their whole serialised content.
+fn conflict_rank(r: &Resource) -> Result<(&str, &str, String), DbError> {
+    Ok((r.account_id.as_str(), r.region.as_str(), serde_json::to_string(r)?))
+}
+
 /// The latest version row of one ARN.
 pub(crate) struct Current {
     version: i64,
@@ -78,12 +91,41 @@ pub(crate) struct Current {
 }
 
 impl Store {
-    /// Record a scan. Inserts the scan row, upserts resource and
-    /// relationship versions of the scan's provider, carries the other
-    /// providers' live rows forward, and returns what changed.
-    pub async fn record_scan(&self, scan: &Scan) -> Result<ScanStats, DbError> {
+    /// Record a scan and group it into workloads, as one step: either
+    /// both are stored or neither is. No reader sees a scan whose
+    /// resources have no placement yet, which sizing would otherwise
+    /// take for an estate with no instances.
+    pub async fn store_scan(
+        &self,
+        scan: &Scan,
+        cfg: &GroupingConfig,
+    ) -> Result<(ScanStats, GroupStats), DbError> {
         let mut tx = self.pool.begin().await?;
+        let stats = Self::record_scan_in(&mut tx, scan).await?;
+        let grouped = Self::group_scan_in(&mut tx, &scan.id, cfg).await?;
+        tx.commit().await?;
+        Ok((stats, grouped))
+    }
 
+    /// Record a scan without grouping it, for tests of recording alone.
+    #[cfg(test)]
+    pub(crate) async fn record_scan(
+        &self,
+        scan: &Scan,
+    ) -> Result<ScanStats, DbError> {
+        let mut tx = self.pool.begin().await?;
+        let stats = Self::record_scan_in(&mut tx, scan).await?;
+        tx.commit().await?;
+        Ok(stats)
+    }
+
+    /// Insert the scan row, upsert resource and relationship versions of
+    /// the scan's provider, carry the other providers' live rows forward,
+    /// and return what changed.
+    async fn record_scan_in(
+        tx: &mut SqliteConnection,
+        scan: &Scan,
+    ) -> Result<ScanStats, DbError> {
         (Query::insert()
             .into_table(Scans::Table)
             .columns([
@@ -202,28 +244,58 @@ impl Store {
         }
 
         // The same ARN can arrive more than once in one scan: instance
-        // type rows carry no account, so every account reports them. First
-        // occurrence wins.
-        let mut seen = std::collections::HashSet::new();
-        let mut duplicates = 0usize;
-        let resources: Vec<&Resource> = scan
+        // type rows carry no account, so every account reports them. An
+        // identical repeat is the same resource and is folded. A repeat
+        // that differs is two resources under one ARN: one is kept and
+        // the other is counted, because it is missing from everything
+        // computed from this scan. Which is kept does not depend on the
+        // order they arrived in, which follows whichever account or
+        // region answered first.
+        let mut stats = ScanStats { seq, ..Default::default() };
+        // Lists whose order means nothing are sorted first, so a cloud
+        // listing them differently is not a different resource.
+        let normalized: Vec<Resource> = scan
             .resources
             .iter()
-            .filter(|r| {
-                let fresh = seen.insert(r.arn.as_str());
-                if !fresh {
-                    duplicates += 1;
-                    tracing::debug!(arn = %r.arn, "duplicate resource in scan");
-                }
-                fresh
+            .cloned()
+            .map(|mut r| {
+                r.body.normalize();
+                r
             })
             .collect();
-        if duplicates > 0 {
-            tracing::debug!(duplicates, "duplicate ARNs dropped");
+        let mut resources: BTreeMap<&str, &Resource> = BTreeMap::new();
+        let mut repeats = 0usize;
+        for r in &normalized {
+            match resources.entry(r.arn.as_str()) {
+                Entry::Vacant(slot) => {
+                    slot.insert(r);
+                }
+                Entry::Occupied(kept) if *kept.get() == r => {
+                    repeats += 1;
+                }
+                Entry::Occupied(mut kept) => {
+                    if conflict_rank(r)? < conflict_rank(kept.get())? {
+                        kept.insert(r);
+                    }
+                    stats.conflicts += 1;
+                    tracing::debug!(
+                        arn = %r.arn,
+                        "a different resource with this ARN is already in the scan"
+                    );
+                }
+            }
+        }
+        if repeats > 0 {
+            tracing::debug!(repeats, "identical repeats of an ARN folded");
+        }
+        if stats.conflicts > 0 {
+            tracing::warn!(
+                conflicts = stats.conflicts,
+                "resources left out: another resource in the scan has their ARN"
+            );
         }
 
-        let mut stats = ScanStats { seq, ..Default::default() };
-        for r in resources {
+        for r in resources.into_values() {
             let body = r.body.to_value()?;
             let hash = content_hash(&r.tags, &body)?;
             let next_version = match current.get(r.arn.as_str()) {
@@ -378,7 +450,6 @@ impl Store {
             query.execute(&mut *tx).await?;
         }
 
-        tx.commit().await?;
         Ok(stats)
     }
 
@@ -578,11 +649,21 @@ impl Store {
             .collect()
     }
 
-    /// Resources present at scan `seq`.
+    /// Resources present at scan `seq`, each ARN once. Two versions of one
+    /// ARN present at the same scan would be counted twice by everything
+    /// downstream, so that is an error.
     pub(crate) async fn live_resources(
         &self,
         seq: i64,
-    ) -> Result<Vec<Resource>, DbError> {
+    ) -> Result<ResourceMap, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::live_resources_in(&mut conn, seq).await
+    }
+
+    pub(crate) async fn live_resources_in(
+        conn: &mut SqliteConnection,
+        seq: i64,
+    ) -> Result<ResourceMap, DbError> {
         let rows = (Query::select()
             .columns([
                 ResourceVersions::Arn,
@@ -596,31 +677,46 @@ impl Store {
             .and_where(Expr::col(ResourceVersions::FirstSeenSeq).lte(seq))
             .and_where(Expr::col(ResourceVersions::LastSeenSeq).gte(seq)))
         .bound()
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
-        rows.into_iter()
-            .map(|row| {
-                let tags: String = row.try_get("tags")?;
-                let body: String = row.try_get("body")?;
-                Ok(Resource {
-                    arn: row.parsed("arn")?,
-                    account_id: row.parsed("account_id")?,
-                    region: row.parsed("region")?,
-                    tags: serde_json::from_str(&tags)?,
-                    body: precip_types::Body::from_value(
-                        row.parsed("kind")?,
-                        serde_json::from_str(&body)?,
-                    )?,
-                })
-            })
-            .collect()
+        let mut resources = ResourceMap::new();
+        for row in rows {
+            let tags: String = row.try_get("tags")?;
+            let body: String = row.try_get("body")?;
+            let resource = Resource {
+                arn: row.parsed("arn")?,
+                account_id: row.parsed("account_id")?,
+                region: row.parsed("region")?,
+                tags: serde_json::from_str(&tags)?,
+                body: precip_types::Body::from_value(
+                    row.parsed("kind")?,
+                    serde_json::from_str(&body)?,
+                )?,
+            };
+            resources.insert_unique(resource).map_err(|e| {
+                DbError::Invalid(format!(
+                    "resource {} has more than one version at scan #{seq}",
+                    e.new_item().arn
+                ))
+            })?;
+        }
+        Ok(resources)
     }
 
-    /// Relationships present at scan `seq`.
+    /// Relationships present at scan `seq`, each edge once. A repeated
+    /// edge would, for one, count a volume twice in its instance's disk.
     pub(crate) async fn live_relationships(
         &self,
         seq: i64,
-    ) -> Result<Vec<Relationship>, DbError> {
+    ) -> Result<BTreeSet<Relationship>, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::live_relationships_in(&mut conn, seq).await
+    }
+
+    pub(crate) async fn live_relationships_in(
+        conn: &mut SqliteConnection,
+        seq: i64,
+    ) -> Result<BTreeSet<Relationship>, DbError> {
         let rows = (Query::select()
             .columns([
                 RelationshipVersions::FromArn,
@@ -631,27 +727,41 @@ impl Store {
             .and_where(Expr::col(RelationshipVersions::FirstSeenSeq).lte(seq))
             .and_where(Expr::col(RelationshipVersions::LastSeenSeq).gte(seq)))
         .bound()
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
-        rows.into_iter()
-            .map(|row| {
-                let edge: String = row.try_get("edge")?;
-                Ok(Relationship {
-                    from_arn: row.parsed("from_arn")?,
-                    edge: edge.parse()?,
-                    to_arn: row.parsed("to_arn")?,
-                })
-            })
-            .collect()
+        let mut relationships = BTreeSet::new();
+        for row in rows {
+            let edge: String = row.try_get("edge")?;
+            let rel = Relationship {
+                from_arn: row.parsed("from_arn")?,
+                edge: edge.parse()?,
+                to_arn: row.parsed("to_arn")?,
+            };
+            if let Some(repeat) = relationships.replace(rel) {
+                return Err(DbError::Invalid(format!(
+                    "relationship {} {} {} is recorded twice at scan #{seq}",
+                    repeat.from_arn, repeat.edge, repeat.to_arn
+                )));
+            }
+        }
+        Ok(relationships)
     }
 
     pub(crate) async fn seq_of(&self, scan_id: &str) -> Result<i64, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::seq_of_in(&mut conn, scan_id).await
+    }
+
+    pub(crate) async fn seq_of_in(
+        conn: &mut SqliteConnection,
+        scan_id: &str,
+    ) -> Result<i64, DbError> {
         let row = (Query::select()
             .column(Scans::Seq)
             .from(Scans::Table)
             .and_where(Expr::col(Scans::Id).eq(scan_id)))
         .bound()
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         Ok(row.try_get("seq")?)
     }

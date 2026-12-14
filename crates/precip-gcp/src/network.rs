@@ -102,29 +102,29 @@ fn rules(firewall: &Arn, d: &Value) -> Vec<(String, body::SecurityGroupRule)> {
     let count = expanded.len();
     let mut out = Vec::new();
     for (action, protocol, range, peer) in expanded {
+        let rule = body::SecurityGroupRule {
+            group: firewall.to_string(),
+            direction: if egress {
+                TrafficDirection::Outbound
+            } else {
+                TrafficDirection::Inbound
+            },
+            action,
+            priority: i32_at(d, "/priority").or(Some(DEFAULT_PRIORITY)),
+            protocol,
+            ports: range,
+            icmp: None,
+            peer: peer.clone(),
+            description: str_at(d, "/description"),
+        };
+        // One rule keeps the firewall's id. The rules it splits into
+        // have none, so each is named by what it says, not by its place.
         let id = if count == 1 {
             firewall.to_string()
         } else {
-            format!("{firewall}#{}", out.len() + 1)
+            format!("{firewall}#{}", rule.content_key())
         };
-        out.push((
-            id,
-            body::SecurityGroupRule {
-                group: firewall.to_string(),
-                direction: if egress {
-                    TrafficDirection::Outbound
-                } else {
-                    TrafficDirection::Inbound
-                },
-                action,
-                priority: i32_at(d, "/priority").or(Some(DEFAULT_PRIORITY)),
-                protocol,
-                ports: range,
-                icmp: None,
-                peer: peer.clone(),
-                description: str_at(d, "/description"),
-            },
-        ));
+        out.push((id, rule));
     }
     out
 }
@@ -319,7 +319,13 @@ pub(crate) fn assemble(ctx: &Batch) -> Collected {
             routes.entry(rid(&n)).or_default().push(r);
         }
     }
-    for (network, members) in routes {
+    // The asset listing promises no order, so the lists built from many
+    // assets are put in one: a network's subnets and routes by id.
+    for subnets in subnets_of.values_mut() {
+        subnets.sort_unstable();
+    }
+    for (network, mut members) in routes {
+        members.sort_by(|a, b| a.name.cmp(&b.name));
         let Some(first) = members.first() else { continue };
         let id = format!("{network}/routes");
         out.resources.push(
@@ -577,7 +583,8 @@ mod tests {
         assert_eq!(got[0].1.peer, Peer::Tag("lb".into()));
         assert_eq!(got[1].1.peer, Peer::ServiceAccount("a@x".into()));
         assert_eq!(got[0].1.ports, Some((8000, 8080)));
-        assert_eq!(got[0].0, "fw#1");
+        assert_eq!(got[0].0, format!("fw#{}", got[0].1.content_key()));
+        assert_ne!(got[0].0, got[1].0, "each split rule has its own name");
         let one = rules(
             &Arn::from("fw"),
             &serde_json::json!({

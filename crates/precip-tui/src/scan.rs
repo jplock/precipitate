@@ -170,10 +170,18 @@ impl App {
         }
         if let Some(result) = finished {
             match result {
-                Ok(s) => self.note(format!(
-                    "stored as scan #{}: {} added, {} changed, {} unchanged, {} reappeared",
-                    s.seq, s.added, s.changed, s.unchanged, s.reappeared
-                )),
+                Ok(s) => {
+                    self.note(format!(
+                        "stored as scan #{}: {} added, {} changed, {} unchanged, {} reappeared",
+                        s.seq, s.added, s.changed, s.unchanged, s.reappeared
+                    ));
+                    if s.conflicts > 0 {
+                        self.note(format!(
+                            "{} resources left out: another resource in the scan has their ARN",
+                            s.conflicts
+                        ));
+                    }
+                }
                 Err(e) => self.note(format!("scan failed: {e}")),
             }
             self.refresh()?;

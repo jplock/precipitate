@@ -12,7 +12,8 @@ pub mod scan;
 pub use body::Body;
 pub use profile::Profile;
 pub use scan::{
-    Provider, Relationship, Resource, ResourceKind, Scan, ScanTarget,
+    DuplicateArn, Provider, Relationship, Resource, ResourceKind, ResourceMap,
+    Scan, ScanTarget, resource_map,
 };
 
 mod disposition;
@@ -20,7 +21,8 @@ pub use disposition::Disposition;
 
 mod workload;
 pub use workload::{
-    GroupingConfig, GroupingSignal, WorkloadMember, fold_chain, folded,
+    GroupingConfig, GroupingSignal, MemberMap, WorkloadMember, fold_chain,
+    folded, member_map,
 };
 
 mod progress;

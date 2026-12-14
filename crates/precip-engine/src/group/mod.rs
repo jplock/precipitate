@@ -12,8 +12,9 @@ use precip_types::scan::{
     Direction, Edge, Relationship, Resource, ResourceKind,
 };
 use precip_types::{
-    AccountId, Arn, Body, EnvName, GroupingConfig, GroupingSignal, PairKey,
-    WorkloadMember, WorkloadName, folded,
+    AccountId, Arn, Body, DuplicateArn, EnvName, GroupingConfig,
+    GroupingSignal, MemberMap, PairKey, ResourceMap, WorkloadMember,
+    WorkloadName, folded, member_map,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -24,17 +25,22 @@ const STACK_ID_TAG: &str = "aws:cloudformation:stack-id";
 
 /// Everything grouping reads, fetched by the store for one scan.
 pub struct Input<'a> {
-    pub resources: &'a [Resource],
-    pub relationships: &'a [Relationship],
+    pub resources: &'a ResourceMap,
+    pub relationships: &'a BTreeSet<Relationship>,
     /// Manual placement by ARN. Wins over every signal.
     pub overrides: &'a BTreeMap<Arn, PairKey>,
     /// Workload names that are really another workload, applied last.
     pub aliases: &'a BTreeMap<WorkloadName, WorkloadName>,
 }
 
-/// Assign every groupable resource to a workload and environment.
-pub fn group(input: &Input<'_>, cfg: &GroupingConfig) -> Vec<WorkloadMember> {
-    Grouper::new(input, cfg).run()
+/// Assign every groupable resource to a workload and environment. Each
+/// resource is placed once; placing one twice is an error rather than a
+/// resource counted in two workloads.
+pub fn group(
+    input: &Input<'_>,
+    cfg: &GroupingConfig,
+) -> Result<MemberMap, DuplicateArn> {
+    member_map(Grouper::new(input, cfg).run())
 }
 
 /// The one value every item agrees on; `None` when there are no items or
@@ -47,7 +53,7 @@ fn unanimous<T: PartialEq>(items: impl IntoIterator<Item = T>) -> Option<T> {
 
 /// Lookups over one scan's resources and relationships.
 struct Index<'a> {
-    by_arn: HashMap<&'a str, &'a Resource>,
+    resources: &'a ResourceMap,
     /// Stack id to the root stack's name.
     stack_root_name: HashMap<&'a str, String>,
     /// From ARN to (edge, to ARN).
@@ -63,8 +69,7 @@ struct Index<'a> {
 
 impl<'a> Index<'a> {
     fn new(input: &Input<'a>, cfg: &GroupingConfig) -> Self {
-        let by_arn: HashMap<&str, &Resource> =
-            input.resources.iter().map(|r| (r.arn.as_str(), r)).collect();
+        let resources = input.resources;
 
         // Cloud tooling groups all collapse into one platform workload.
         let is_platform = |name: &str| {
@@ -75,14 +80,13 @@ impl<'a> Index<'a> {
         let mut stack_root_name = HashMap::new();
         let mut accounts = HashMap::new();
         let mut vpc_names = HashMap::new();
-        for r in input.resources {
+        for r in resources {
             match &r.body {
                 Body::DeploymentGroup(stack) => {
                     let root = stack
                         .root_id
                         .as_deref()
-                        .and_then(|id| by_arn.get(id))
-                        .copied()
+                        .and_then(|id| resources.get(id))
                         .unwrap_or(r);
                     if let Some(name) = root.name() {
                         let name = if is_platform(name) {
@@ -142,11 +146,11 @@ impl<'a> Index<'a> {
                 .push((rel.edge, rel.from_arn.as_str()));
         }
 
-        Self { by_arn, stack_root_name, out, inbound, accounts, vpc_names }
+        Self { resources, stack_root_name, out, inbound, accounts, vpc_names }
     }
 
     fn get(&self, arn: &str) -> Option<&'a Resource> {
-        self.by_arn.get(arn).copied()
+        self.resources.get(arn)
     }
 
     /// The ARNs related to `arn` by `edge`, followed in `direction`.
@@ -299,8 +303,6 @@ impl<'a> Grouper<'a> {
         let by_stack = self.place_by_stack(&placed);
         members.extend(by_stack);
         self.claim_for_single_workload_accounts(&mut members);
-
-        members.sort_by(|a, b| (&a.pair, &a.arn).cmp(&(&b.pair, &b.arn)));
         members
     }
 

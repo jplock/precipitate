@@ -152,18 +152,25 @@ storage_sleds  = ceil(storage_demand / sled_disk)
 sleds = max(compute_sleds, storage_sleds)
 ----
 
-. Headroom, N+1 per rack by default.
+. Racks and headroom, N+1 per rack by default. Every rack keeps its headroom, so a rack takes
+`sleds_per_rack - headroom` sleds of demand.
 +
 ----
-sleds = sleds + headroom
+racks = max(1, ceil(sleds / (sleds_per_rack - headroom)))
+sleds = sleds + headroom * racks
 ----
 
-. Racks. Spare slots are reported as room for N more instances of the median size <<rfd70>>.
+. Empty rack positions. These are positions without a sled, not spare capacity.
 +
 ----
-racks = ceil(sleds / sleds_per_rack)
-spare = racks * sleds_per_rack - sleds
+empty = racks * sleds_per_rack - sleds
 ----
+
+An instance is packed only if it can move, has a known vCPU and memory, and fits one sled's usable
+capacity after growth. The others are named with the reason, and while any that can move is left out
+the count is reported as a lower bound. Instances under a strategy that is not sized are totalled by
+strategy. Managed services, unattached volumes and instance-store disks in sized workloads are counted
+and reported, and add nothing to the sleds.
 
 == Open questions
 

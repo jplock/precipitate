@@ -1,6 +1,6 @@
 use super::*;
 use precip_types::scan::ResourceKind;
-use precip_types::{EnvName, GroupingSignal, WorkloadName};
+use precip_types::{EnvName, GroupingSignal, WorkloadMember, WorkloadName};
 
 const P: &str = "arn:aws:ec2:us-east-1:111111111111";
 
@@ -251,10 +251,17 @@ fn fixture() -> Fixture {
 
 fn rendered() -> String {
     let f = fixture();
+    render_with(&f, f.members.clone())
+}
+
+/// The pair's Terraform over the fixture's resources and `members`.
+fn render_with(f: &Fixture, members: Vec<WorkloadMember>) -> String {
     render(&Input {
-        resources: &f.resources,
-        relationships: &f.relationships,
-        members: &f.members,
+        resources: &precip_types::resource_map(f.resources.iter().cloned())
+            .expect("fixture ARNs are unique"),
+        relationships: &f.relationships.iter().cloned().collect(),
+        members: &precip_types::member_map(members)
+            .expect("fixture placements are unique"),
         pair: &pair(),
     })
 }
@@ -359,15 +366,17 @@ fn security_groups_become_rules_targeting_their_instances() {
     let body = parsed();
     let fw = block(&body, "oxide_vpc_firewall_rules", "shop-vpc");
     let rules = text(&fw);
-    for name in ["web-1", "web-2", "db-1", "db-4"] {
+    // Rules are numbered in ARN order within their group: for `db` that
+    // is GRE, Postgres, ping, tag.
+    for name in ["web-1", "web-2", "db-2", "db-3"] {
         assert!(
             rules.contains(&format!("\"{name}\"")),
             "no rule {name} in {rules}"
         );
     }
     assert!(
-        !rules.contains("\"db-2\"") && !rules.contains("\"db-3\""),
-        "the tag and GRE rules are left out"
+        !rules.contains("\"db-1\" =") && !rules.contains("\"db-4\" ="),
+        "the GRE and tag rules are left out"
     );
     assert!(rules.contains("\"443\""), "{rules}");
     assert!(
@@ -439,12 +448,7 @@ fn what_does_not_translate_is_listed_in_the_header() {
 #[test]
 fn a_pair_without_resources_still_renders_its_project() {
     let f = fixture();
-    let out = render(&Input {
-        resources: &f.resources,
-        relationships: &f.relationships,
-        members: &[],
-        pair: &pair(),
-    });
+    let out = render_with(&f, Vec::new());
     let body: Body = hcl::from_str(&out).unwrap();
     assert_eq!(body.blocks().count(), 1);
 }

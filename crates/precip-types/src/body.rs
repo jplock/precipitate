@@ -125,6 +125,44 @@ impl Body {
         }
     }
 
+    /// Put every list whose order carries no meaning into sorted order,
+    /// so the same resource is the same value however the cloud happened
+    /// to list its parts. An instance's subnets are left alone: they are
+    /// primary first, and the scanners order them.
+    pub fn normalize(&mut self) {
+        match self {
+            Self::InstanceType(b) => {
+                if let Some(a) = &mut b.architectures {
+                    a.sort_unstable();
+                }
+            }
+            Self::Volume(b) => b.attached_to.sort_unstable(),
+            Self::Network(b) => b.cidr_blocks.sort_unstable(),
+            Self::Subnet(b) => b.ipv6_cidr_blocks.sort_unstable(),
+            Self::RouteTable(b) => {
+                b.subnets.sort_unstable();
+                b.routes.sort_unstable();
+            }
+            Self::InternetGateway(b) => b.networks.sort_unstable(),
+            Self::NatGateway(b) => b.public_ips.sort_unstable(),
+            Self::PrefixList(b) => b.entries.sort_unstable(),
+            Self::ScaleGroup(b) => b.instance_types.sort_unstable(),
+            Self::LoadBalancer(b) => b.security_groups.sort_unstable(),
+            Self::TargetGroup(b) => b.load_balancers.sort_unstable(),
+            Self::Account(_)
+            | Self::Instance(_)
+            | Self::Image(_)
+            | Self::SecurityGroup(_)
+            | Self::SecurityGroupRule(_)
+            | Self::PeeringConnection(_)
+            | Self::LaunchTemplate(_)
+            | Self::LaunchConfiguration(_)
+            | Self::PublicIp(_)
+            | Self::DeploymentGroup(_)
+            | Self::ManagedService(_) => {}
+        }
+    }
+
     /// The fields alone, as the database stores them.
     pub fn to_value(&self) -> Result<serde_json::Value, serde_json::Error> {
         let mut tagged = serde_json::to_value(self)?;
@@ -410,6 +448,24 @@ pub struct SecurityGroupRule {
     pub description: Option<String>,
 }
 
+impl SecurityGroupRule {
+    /// A name for a rule the cloud gives no id of its own: one of the
+    /// rules a single NSG rule or firewall expands into, or an entry of a
+    /// security list. It is made from everything the rule says, so the
+    /// rule keeps its name wherever the cloud lists it and whatever is
+    /// added or removed around it. Two entries that say the same thing
+    /// share a name, as they are one rule to a firewall.
+    pub fn content_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        // Serialising this struct cannot fail: it holds only strings,
+        // numbers and enums of those.
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let mut key = hex::encode(Sha256::digest(bytes));
+        key.truncate(12);
+        key
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrafficDirection {
@@ -470,8 +526,19 @@ pub enum Peer {
     ServiceTag(String),
 }
 
-/// One route of a route table.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// One route of a route table. Ordered so a table's routes can be kept
+/// in one order; routes are matched by prefix, not by position.
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+)]
 #[serde(default)]
 pub struct Route {
     /// A CIDR, or a prefix list by ARN.
@@ -481,7 +548,17 @@ pub struct Route {
 }
 
 /// Where a route sends traffic.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteTarget {
     /// Within the network; Oxide's system router covers these.

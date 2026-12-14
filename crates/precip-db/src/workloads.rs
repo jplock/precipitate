@@ -8,10 +8,11 @@ use crate::schema::{
     WorkloadEnvironments, WorkloadMembers, WorkloadOverrides, Workloads,
 };
 use crate::{DbError, Store};
-use precip_engine::sizing::inputs::{self, SizedInstance};
+use precip_engine::sizing::inputs::{self, SizingInputs};
 use precip_engine::{group, terraform};
 use precip_types::{
-    Arn, Disposition, GroupingConfig, PairKey, WorkloadMember, WorkloadName,
+    Arn, Disposition, GroupingConfig, MemberMap, PairKey, WorkloadMember,
+    WorkloadName, member_map,
 };
 use sea_query::{
     Expr, ExprTrait, Func, IntoColumnRef, OnConflict, Order, Query,
@@ -79,6 +80,13 @@ pub(crate) fn group_concat(col: impl IntoColumnRef) -> Expr {
 impl Store {
     /// The disposition given to every new workload and environment pair.
     pub async fn default_disposition(&self) -> Result<Disposition, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::default_disposition_in(&mut conn).await
+    }
+
+    pub async fn default_disposition_in(
+        conn: &mut SqliteConnection,
+    ) -> Result<Disposition, DbError> {
         let row = (Query::select()
             .column(Settings::Value)
             .from(Settings::Table)
@@ -87,7 +95,7 @@ impl Store {
                     .eq(Setting::DefaultDisposition.as_str()),
             ))
         .bound()
-        .fetch_one(&self.pool)
+        .fetch_one(&mut *conn)
         .await?;
         row.parsed("value")
     }
@@ -115,7 +123,10 @@ impl Store {
                     WorkloadEnvironments::Workload,
                     WorkloadEnvironments::Environment,
                 ])
-                .from(WorkloadEnvironments::Table))
+                .from(WorkloadEnvironments::Table)
+                // History rows are written in this order.
+                .order_by(WorkloadEnvironments::Workload, Order::Asc)
+                .order_by(WorkloadEnvironments::Environment, Order::Asc))
             .bound()
             .fetch_all(&mut *conn)
             .await?;
@@ -145,11 +156,24 @@ impl Store {
         scan_id: &str,
         cfg: &GroupingConfig,
     ) -> Result<GroupStats, DbError> {
-        let seq = self.seq_of(scan_id).await?;
-        let resources = self.live_resources(seq).await?;
-        let relationships = self.live_relationships(seq).await?;
-        let overrides = self.overrides().await?;
-        let aliases = self.aliases().await?;
+        let mut tx = self.pool.begin().await?;
+        let stats = Self::group_scan_in(&mut tx, scan_id, cfg).await?;
+        tx.commit().await?;
+        Ok(stats)
+    }
+
+    /// Grouping inside the caller's transaction, so it reads what the
+    /// transaction has written and commits with it.
+    pub(crate) async fn group_scan_in(
+        tx: &mut SqliteConnection,
+        scan_id: &str,
+        cfg: &GroupingConfig,
+    ) -> Result<GroupStats, DbError> {
+        let seq = Self::seq_of_in(tx, scan_id).await?;
+        let resources = Self::live_resources_in(tx, seq).await?;
+        let relationships = Self::live_relationships_in(tx, seq).await?;
+        let overrides = Self::overrides_in(tx).await?;
+        let aliases = Self::aliases_in(tx).await?;
         let members = group::group(
             &group::Input {
                 resources: &resources,
@@ -158,10 +182,9 @@ impl Store {
                 aliases: &aliases,
             },
             cfg,
-        );
+        )?;
 
-        let default = self.default_disposition().await?.as_str();
-        let mut tx = self.pool.begin().await?;
+        let default = Self::default_disposition_in(tx).await?.as_str();
         (Query::delete()
             .from_table(WorkloadMembers::Table)
             .and_where(Expr::col(WorkloadMembers::ScanId).eq(scan_id)))
@@ -249,8 +272,6 @@ impl Store {
                 .await?;
             }
         }
-        tx.commit().await?;
-
         let unassigned = members
             .iter()
             .filter(|m| m.signal == precip_types::GroupingSignal::Unassigned)
@@ -272,11 +293,18 @@ impl Store {
     pub async fn aliases(
         &self,
     ) -> Result<BTreeMap<WorkloadName, WorkloadName>, DbError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::aliases_in(&mut conn).await
+    }
+
+    pub async fn aliases_in(
+        conn: &mut SqliteConnection,
+    ) -> Result<BTreeMap<WorkloadName, WorkloadName>, DbError> {
         let rows = (Query::select()
             .columns([WorkloadAliases::Alias, WorkloadAliases::Workload])
             .from(WorkloadAliases::Table))
         .bound()
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
             .map(|row| {
@@ -310,11 +338,8 @@ impl Store {
         Ok(())
     }
 
-    /// Every placed resource of a scan.
-    pub async fn members(
-        &self,
-        scan_id: &str,
-    ) -> Result<Vec<WorkloadMember>, DbError> {
+    /// Every placed resource of a scan, each once.
+    pub async fn members(&self, scan_id: &str) -> Result<MemberMap, DbError> {
         let rows = (Query::select()
             .columns([
                 WorkloadMembers::Arn,
@@ -323,14 +348,12 @@ impl Store {
                 WorkloadMembers::Signal,
             ])
             .from(WorkloadMembers::Table)
-            .and_where(Expr::col(WorkloadMembers::ScanId).eq(scan_id))
-            .order_by(WorkloadMembers::Workload, Order::Asc)
-            .order_by(WorkloadMembers::Environment, Order::Asc)
-            .order_by(WorkloadMembers::Arn, Order::Asc))
+            .and_where(Expr::col(WorkloadMembers::ScanId).eq(scan_id)))
         .bound()
         .fetch_all(&self.pool)
         .await?;
-        rows.into_iter()
+        let members = rows
+            .into_iter()
             .map(|row| {
                 let signal: String = row.try_get("signal")?;
                 Ok(WorkloadMember {
@@ -342,7 +365,8 @@ impl Store {
                     signal: signal.parse()?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, DbError>>()?;
+        Ok(member_map(members)?)
     }
 
     /// Set the disposition of one workload and environment pair. Every
@@ -673,7 +697,10 @@ impl Store {
                 })
             })
             .collect::<Result<_, DbError>>()?;
-        out.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+        // The ARN settles resources of one kind that share a name.
+        out.sort_by(|a, b| {
+            (&a.kind, &a.name, &a.arn).cmp(&(&b.kind, &b.name, &b.arn))
+        });
         Ok(out)
     }
 
@@ -711,25 +738,26 @@ impl Store {
             .collect()
     }
 
-    /// Instances of sized pairs at a scan, with type and volume data
-    /// resolved and fit assessed against `profile`.
-    pub async fn sized_instances(
+    /// What sizing works from at a scan: the instances of sized pairs,
+    /// with type and volume data resolved and fit assessed against
+    /// `profile`, and what is left out of the count.
+    pub async fn sizing_inputs(
         &self,
         scan_id: &str,
         profile: &precip_types::Profile,
-    ) -> Result<Vec<SizedInstance>, DbError> {
+    ) -> Result<SizingInputs, DbError> {
         let seq = self.seq_of(scan_id).await?;
         let resources = self.live_resources(seq).await?;
         let relationships = self.live_relationships(seq).await?;
         let members = self.members(scan_id).await?;
         let dispositions = self.pair_dispositions().await?;
-        Ok(inputs::sized_instances(
+        Ok(inputs::sizing_inputs(
             &resources,
             &relationships,
             &members,
             &dispositions,
             profile,
-        ))
+        )?)
     }
 
     /// Oxide Terraform for one pair's resources at a scan.
@@ -826,8 +854,8 @@ impl Store {
     }
 
     /// Manual placements by ARN.
-    pub(crate) async fn overrides(
-        &self,
+    pub(crate) async fn overrides_in(
+        conn: &mut SqliteConnection,
     ) -> Result<BTreeMap<Arn, PairKey>, DbError> {
         let rows = (Query::select()
             .columns([
@@ -837,7 +865,7 @@ impl Store {
             ])
             .from(WorkloadOverrides::Table))
         .bound()
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
             .map(|row| {

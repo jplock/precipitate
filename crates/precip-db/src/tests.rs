@@ -2,14 +2,18 @@ use super::*;
 use crate::kinds::Setting;
 use crate::query::Bound;
 use crate::scans::content_hash;
-use crate::schema::{Settings, WorkloadOverrides};
+use crate::schema::{
+    RelationshipVersions, ResourceVersions, Settings, WorkloadOverrides,
+};
 use precip_engine::schedule::{Blackout, Schedule, Slot, Weekdays};
-use precip_types::body::Instance;
+use precip_engine::sizing::profiles::BuiltinProfile;
+use precip_types::body::{Instance, LoadBalancer};
 use precip_types::scan::{
     Edge, Relationship, Resource, ResourceKind, ScanTarget, TargetStatus,
 };
 use precip_types::{
-    Arn, Disposition, GroupingConfig, PairKey, Provider, Scan, WorkloadMember,
+    Arn, Disposition, GroupingConfig, MemberMap, PairKey, Provider, Scan,
+    WorkloadMember,
 };
 use sea_query::{Expr, ExprTrait, Query};
 use std::collections::BTreeMap;
@@ -193,7 +197,7 @@ fn fixture(
     s
 }
 
-async fn grouped(s: Scan) -> (Store, Vec<WorkloadMember>) {
+async fn grouped(s: Scan) -> (Store, MemberMap) {
     let store = memory_store().await;
     store.record_scan(&s).await.expect("record");
     store.group_scan(&s.id, &GroupingConfig::default()).await.expect("group");
@@ -201,11 +205,8 @@ async fn grouped(s: Scan) -> (Store, Vec<WorkloadMember>) {
     (store, members)
 }
 
-fn find<'a>(members: &'a [WorkloadMember], arn: &str) -> &'a WorkloadMember {
-    members
-        .iter()
-        .find(|m| m.arn == arn)
-        .unwrap_or_else(|| panic!("{arn} not placed"))
+fn find<'a>(members: &'a MemberMap, arn: &str) -> &'a WorkloadMember {
+    members.get(arn).unwrap_or_else(|| panic!("{arn} not placed"))
 }
 
 #[tokio::test]
@@ -1345,4 +1346,196 @@ fn content_hash_is_lowercase_hex_sha256() {
         content_hash(&tags, &body).expect("hash"),
         "df8a0a0976988645d45605ec599e118fd2ea0a5b1a7a9a07e889a310c65f3bea"
     );
+}
+
+fn type_of(r: &Resource) -> Option<&str> {
+    let precip_types::Body::Instance(i) = &r.body else { return None };
+    i.instance_type.as_deref()
+}
+
+#[tokio::test]
+async fn a_repeated_arn_is_folded_when_identical_and_counted_when_not() {
+    let store = memory_store().await;
+    let stats = store
+        .record_scan(&scan(
+            "s1",
+            1,
+            vec![
+                instance(I1, "m6i.large"),
+                instance(I1, "m6i.large"),
+                instance(I2, "t3.micro"),
+                instance(I2, "t3.large"),
+            ],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        stats,
+        ScanStats { seq: 1, added: 2, conflicts: 1, ..Default::default() },
+        "the identical repeat is one resource; the differing one is a conflict"
+    );
+    let live = store.live_resources(1).await.unwrap();
+    assert_eq!(live.len(), 2);
+    let kept = live.get(I2).and_then(type_of).map(str::to_string);
+
+    // The same two resources arriving the other way round keep the same
+    // one.
+    let other = memory_store().await;
+    other
+        .record_scan(&scan(
+            "s1",
+            1,
+            vec![instance(I2, "t3.large"), instance(I2, "t3.micro")],
+        ))
+        .await
+        .unwrap();
+    let live = other.live_resources(1).await.unwrap();
+    assert_eq!(live.get(I2).and_then(type_of), kept.as_deref());
+    assert_eq!(kept.as_deref(), Some("t3.large"));
+}
+
+#[tokio::test]
+async fn two_versions_of_one_arn_at_a_scan_are_refused() {
+    let store = memory_store().await;
+    store
+        .record_scan(&scan("s1", 1, vec![instance(I1, "m6i.large")]))
+        .await
+        .unwrap();
+    store
+        .record_scan(&scan("s2", 2, vec![instance(I1, "m6i.xlarge")]))
+        .await
+        .unwrap();
+    assert_eq!(store.live_resources(2).await.unwrap().len(), 1);
+
+    // Stretch the closed version over the scan its successor started at,
+    // as a damaged database would have it.
+    (Query::update()
+        .table(ResourceVersions::Table)
+        .value(ResourceVersions::LastSeenSeq, 2)
+        .and_where(Expr::col(ResourceVersions::Version).eq(1)))
+    .bound()
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    let err = store.live_resources(2).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!("resource {I1} has more than one version at scan #2")
+    );
+    let profile = BuiltinProfile::Gen1.profile().unwrap();
+    assert!(
+        store.sizing_inputs("s2", &profile).await.is_err(),
+        "sizing refuses to count the instance twice"
+    );
+}
+
+#[tokio::test]
+async fn a_relationship_recorded_twice_at_a_scan_is_refused() {
+    let store = memory_store().await;
+    let with = |id: &str, day| scan(id, day, vec![instance(I1, "m6i.large")]);
+    let mut without = with("s2", 2);
+    without.relationships.clear();
+    store.record_scan(&with("s1", 1)).await.unwrap();
+    store.record_scan(&without).await.unwrap();
+    store.record_scan(&with("s3", 3)).await.unwrap();
+    assert_eq!(store.live_relationships(3).await.unwrap().len(), 1);
+
+    // Stretch the edge's first span over the scan its second started at.
+    (Query::update()
+        .table(RelationshipVersions::Table)
+        .value(RelationshipVersions::LastSeenSeq, 3)
+        .and_where(Expr::col(RelationshipVersions::FirstSeenSeq).eq(1)))
+    .bound()
+    .execute(&store.pool)
+    .await
+    .unwrap();
+    let err = store.live_relationships(3).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "relationship {V1} attached_to {I1} is recorded twice at scan #3"
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_scan_is_stored_and_grouped_together_or_not_at_all() {
+    let store = memory_store().await;
+    let cfg = GroupingConfig::default();
+    let (stats, grouped) = store
+        .store_scan(&scan("s1", 1, vec![instance(I1, "m6i.large")]), &cfg)
+        .await
+        .unwrap();
+    assert_eq!((stats.added, grouped.resources), (1, 1));
+    assert_eq!(store.members("s1").await.unwrap().len(), 1);
+
+    // With nowhere to put placements, grouping fails and takes the
+    // scan's own rows back with it.
+    sqlx::query("DROP TABLE workload_members")
+        .execute(&store.pool)
+        .await
+        .unwrap();
+    let failed = store
+        .store_scan(&scan("s2", 2, vec![instance(I2, "t3.micro")]), &cfg)
+        .await;
+    assert!(failed.is_err());
+    let scans = store.list_scans().await.unwrap();
+    assert_eq!(
+        scans.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["s1"],
+        "the scan that could not be grouped was not stored"
+    );
+    assert!(store.live_resources(1).await.unwrap().get(I2).is_none());
+}
+
+#[tokio::test]
+async fn sizing_refuses_a_scan_with_an_unplaced_instance() {
+    let store = memory_store().await;
+    let profile = BuiltinProfile::Gen1.profile().unwrap();
+    store
+        .record_scan(&scan("s1", 1, vec![instance(I1, "m6i.large")]))
+        .await
+        .unwrap();
+    let err = store.sizing_inputs("s1", &profile).await.unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "instance {I1} has no workload; group the scan before sizing it"
+        )
+    );
+
+    store.group_scan("s1", &GroupingConfig::default()).await.unwrap();
+    assert!(store.sizing_inputs("s1", &profile).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_list_in_another_order_is_the_same_resource() {
+    let store = memory_store().await;
+    let lb = "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/shop/1";
+    let balancer = |groups: &[&str]| Resource {
+        arn: lb.into(),
+        account_id: "123456789012".into(),
+        region: "us-east-1".into(),
+        tags: BTreeMap::new(),
+        body: precip_types::Body::LoadBalancer(LoadBalancer {
+            security_groups: groups.iter().map(|g| g.to_string()).collect(),
+            ..Default::default()
+        }),
+    };
+    store
+        .record_scan(&scan("s1", 1, vec![balancer(&["sg-b", "sg-a"])]))
+        .await
+        .unwrap();
+    let s2 = store
+        .record_scan(&scan("s2", 2, vec![balancer(&["sg-a", "sg-b"])]))
+        .await
+        .unwrap();
+    assert_eq!(s2, ScanStats { seq: 2, unchanged: 1, ..Default::default() });
+    let live = store.live_resources(2).await.unwrap();
+    let Some(precip_types::Body::LoadBalancer(b)) =
+        live.get(lb).map(|r| &r.body)
+    else {
+        panic!("no load balancer");
+    };
+    assert_eq!(b.security_groups, ["sg-a", "sg-b"]);
 }

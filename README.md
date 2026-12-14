@@ -105,8 +105,16 @@ rehost, relocate and replatform are sized and scheduled.
 **Size.** precip follows the 8 steps in RFD 0001: it totals vCPUs, memory
 and disk, applies a growth factor, and packs instances onto sleds, largest
 memory first, to 75% of usable capacity by default, with one spare sled
-per rack. It names each instance that needs a change to move, such as
+in every rack. It names each instance that needs a change to move, such as
 "13 volumes exceeds 12 disks per instance; consolidate".
+
+The count is for allocated vCPU and memory, one to one, with stopped
+instances sized like running ones. Only instances and their attached disks
+are sized. `precip size` lists everything that is not in the count: instances
+that cannot move, have no known size or are larger than one sled; workloads
+whose strategy is not sized; and the managed services, unattached volumes
+and instance-store disks of sized workloads. While an instance that can move
+is left out, the count is marked as a lower bound.
 
 | Profile | Sleds per rack | Usable capacity from |
 |---|---|---|

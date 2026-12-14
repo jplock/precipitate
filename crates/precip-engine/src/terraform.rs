@@ -12,7 +12,7 @@ use precip_types::body::{
     self, Peer, Protocol, RouteTarget, RuleAction, TrafficDirection,
 };
 use precip_types::scan::{Edge, Relationship, Resource};
-use precip_types::{Body as ResourceBody, PairKey, WorkloadMember};
+use precip_types::{Body as ResourceBody, MemberMap, PairKey, ResourceMap};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const GIB: i64 = 1 << 30;
@@ -33,9 +33,9 @@ const DEFAULT_GATEWAY: &str = "default";
 
 /// Everything rendering reads.
 pub struct Input<'a> {
-    pub resources: &'a [Resource],
-    pub relationships: &'a [Relationship],
-    pub members: &'a [WorkloadMember],
+    pub resources: &'a ResourceMap,
+    pub relationships: &'a BTreeSet<Relationship>,
+    pub members: &'a MemberMap,
     pub pair: &'a PairKey,
 }
 
@@ -114,7 +114,6 @@ fn resource(kind: &str, label: &str) -> hcl::BlockBuilder {
 /// One rendered pair: blocks in order, and the findings for its header.
 struct Plan<'a> {
     input: &'a Input<'a>,
-    by_arn: HashMap<&'a str, &'a Resource>,
     blocks: Vec<Block>,
     findings: Vec<String>,
     /// ARN to the Oxide name given to it, by kind of Oxide resource.
@@ -126,7 +125,8 @@ struct Plan<'a> {
 
 impl<'a> Plan<'a> {
     fn name_of(&self, arn: &str) -> String {
-        self.by_arn
+        self.input
+            .resources
             .get(arn)
             .and_then(|r| r.tags.get("Name").map(String::as_str).or(r.name()))
             .unwrap_or_else(|| last_segment(arn))
@@ -134,7 +134,7 @@ impl<'a> Plan<'a> {
     }
 
     fn body_of(&self, arn: &str) -> Option<&'a ResourceBody> {
-        self.by_arn.get(arn).map(|r| &r.body)
+        self.input.resources.get(arn).map(|r| &r.body)
     }
 
     /// The rendered instances related to `group` by `has_security_group`.
@@ -157,7 +157,6 @@ impl<'a> Plan<'a> {
 pub fn render(input: &Input<'_>) -> String {
     let mut plan = Plan {
         input,
-        by_arn: input.resources.iter().map(|r| (r.arn.as_str(), r)).collect(),
         blocks: Vec::new(),
         findings: Vec::new(),
         vpcs: BTreeMap::new(),
@@ -175,7 +174,7 @@ pub fn render(input: &Input<'_>) -> String {
     let mut volumes: Vec<(&Resource, &body::Volume)> = Vec::new();
     let mut public_ips: Vec<(&Resource, &body::PublicIp)> = Vec::new();
     for arn in &members {
-        let Some(r) = plan.by_arn.get(arn).copied() else { continue };
+        let Some(r) = input.resources.get(*arn) else { continue };
         if let ResourceBody::Instance(i) = &r.body {
             instances.push((r, i));
         } else if let ResourceBody::Volume(v) = &r.body {

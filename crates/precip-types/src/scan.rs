@@ -2,6 +2,7 @@
 
 use crate::body::Body;
 use crate::{AccountId, Arn, Region};
+use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -191,6 +192,39 @@ impl Resource {
     }
 }
 
+impl IdOrdItem for Resource {
+    type Key<'a> = &'a str;
+
+    fn key(&self) -> Self::Key<'_> {
+        self.arn.as_str()
+    }
+
+    id_upcast!();
+}
+
+/// Resources keyed by ARN, in ARN order. An ARN is present once, so
+/// nothing that walks the map can count a resource twice.
+pub type ResourceMap = IdOrdMap<Resource>;
+
+/// The same ARN was given twice where each may appear once.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{what} {arn} appears more than once")]
+pub struct DuplicateArn {
+    /// What the ARN names: a resource, or a placement.
+    pub what: &'static str,
+    pub arn: Arn,
+}
+
+/// Key `resources` by ARN, refusing an ARN that appears twice.
+pub fn resource_map(
+    resources: impl IntoIterator<Item = Resource>,
+) -> Result<ResourceMap, DuplicateArn> {
+    ResourceMap::from_iter_unique(resources).map_err(|e| DuplicateArn {
+        what: "resource",
+        arn: e.new_item().arn.clone(),
+    })
+}
+
 crate::named_enum! {
 pub enum Edge {
     AttachedTo = "attached_to",
@@ -203,7 +237,11 @@ pub enum Edge {
 }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// One edge between two resources. Ordered and comparable so a set of
+/// them holds each edge once.
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 pub struct Relationship {
     pub from_arn: Arn,
     pub edge: Edge,
@@ -227,6 +265,72 @@ mod tests {
             .into(),
             body,
         }
+    }
+
+    #[test]
+    fn an_arn_appears_once_in_a_resource_map() {
+        let r = resource(Body::Network(body::Network::default()));
+        let map = resource_map([r.clone()]).expect("one resource");
+        assert_eq!(map.get("arn:x"), Some(&r));
+        assert_eq!(
+            resource_map([r.clone(), r]).unwrap_err().to_string(),
+            "resource arn:x appears more than once"
+        );
+    }
+
+    #[test]
+    fn lists_without_an_order_are_sorted_and_interfaces_are_left() {
+        let mut table = Body::RouteTable(body::RouteTable {
+            subnets: vec!["s-b".into(), "s-a".into()],
+            routes: vec![
+                body::Route {
+                    destination: Some("10.9.0.0/16".into()),
+                    ..Default::default()
+                },
+                body::Route {
+                    destination: Some("10.1.0.0/16".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        table.normalize();
+        let Body::RouteTable(t) = &table else { panic!("not a table") };
+        assert_eq!(t.subnets, ["s-a", "s-b"]);
+        assert_eq!(
+            t.routes[0].destination.as_deref(),
+            Some("10.1.0.0/16"),
+            "routes are matched by prefix, so their order is ours to fix"
+        );
+
+        let mut instance = Body::Instance(body::Instance {
+            subnets: vec!["s-primary".into(), "s-a".into()],
+            ..Default::default()
+        });
+        instance.normalize();
+        let Body::Instance(i) = &instance else { panic!("not an instance") };
+        assert_eq!(i.subnets, ["s-primary", "s-a"], "primary stays first");
+    }
+
+    #[test]
+    fn a_rule_without_an_id_is_named_by_what_it_says() {
+        let rule = |ports| body::SecurityGroupRule {
+            group: "sg".into(),
+            direction: body::TrafficDirection::Inbound,
+            action: body::RuleAction::Allow,
+            priority: Some(100),
+            protocol: body::Protocol::Tcp,
+            ports,
+            icmp: None,
+            peer: body::Peer::IpNet("10.0.0.0/8".into()),
+            description: None,
+        };
+        let https = rule(Some((443, 443)));
+        assert_eq!(https.content_key(), rule(Some((443, 443))).content_key());
+        assert_ne!(https.content_key(), rule(Some((80, 80))).content_key());
+        // Pinned: a rule's name must not change between releases, or
+        // every such rule would look removed and added again.
+        assert_eq!(https.content_key(), "74adcb9ec295");
     }
 
     #[test]

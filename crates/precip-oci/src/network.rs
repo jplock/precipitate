@@ -176,6 +176,8 @@ impl Listed {
             ));
         }
 
+        // Each table's subnets are sorted below: the subnet listing
+        // promises no order.
         let mut subnets_of_table: HashMap<String, Vec<String>> = HashMap::new();
         for s in live(&self.subnets) {
             let Some(id) = str_at(&s, "/id") else { continue };
@@ -211,14 +213,15 @@ impl Listed {
         for list in live(&self.security_lists) {
             let Some(id) = str_at(&list, "/id") else { continue };
             self.group(ctx, &mut out, &id, &list);
-            for (key, direction, tag) in [
-                ("/ingressSecurityRules", TrafficDirection::Inbound, "in"),
-                ("/egressSecurityRules", TrafficDirection::Outbound, "out"),
+            for (key, direction) in [
+                ("/ingressSecurityRules", TrafficDirection::Inbound),
+                ("/egressSecurityRules", TrafficDirection::Outbound),
             ] {
                 let rules = list.pointer(key).and_then(Value::as_array);
-                for (n, v) in rules.into_iter().flatten().enumerate() {
+                for v in rules.into_iter().flatten() {
                     let Some(r) = rule(&id, v, direction) else { continue };
-                    let rule_id = format!("{id}#{tag}{}", n + 1);
+                    // Named by what it says, not by its place in the list.
+                    let rule_id = format!("{id}#{}", r.content_key());
                     out.relate(
                         Arn::from(rule_id.as_str()),
                         Edge::RuleOf,
@@ -282,8 +285,14 @@ impl Listed {
                     name: str_at(&rt, "/displayName"),
                     network_id: str_at(&rt, "/vcnId"),
                     main: default_tables.contains_key(&id),
-                    subnets:
-                        subnets_of_table.get(&id).cloned().unwrap_or_default(),
+                    subnets: {
+                        let mut subnets = subnets_of_table
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default();
+                        subnets.sort_unstable();
+                        subnets
+                    },
                     routes,
                 }),
             ));
@@ -447,7 +456,7 @@ mod tests {
         let rules = rules(&out);
         assert_eq!(rules.len(), 4);
         let (id, https) = rules[0];
-        assert_eq!(id, "sl.web#in1");
+        assert_eq!(id, format!("sl.web#{}", https.content_key()));
         assert_eq!(
             (https.protocol.clone(), https.ports),
             (Protocol::Tcp, Some((443, 443)))
@@ -459,7 +468,7 @@ mod tests {
             (Protocol::Icmp, Some((3, Some(4))))
         );
         let (id, services) = rules[2];
-        assert_eq!(id, "sl.web#out1");
+        assert_eq!(id, format!("sl.web#{}", services.content_key()));
         assert_eq!(services.direction, TrafficDirection::Outbound);
         assert_eq!(
             services.peer,
