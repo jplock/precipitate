@@ -1,16 +1,17 @@
 //! The Sizing tab: the assumptions the user can change, and the result.
 
 use crate::{App, TuiError};
-use precip_engine::sizing::inputs::SizedInstance;
+use precip_engine::sizing::inputs::SizingInputs;
 use precip_engine::sizing::profiles::BuiltinProfile;
 use precip_engine::sizing::{Assumptions, Instance, Sizing, WorkloadDemand};
 
 /// Sizing state: the profile, the assumptions the user can turn, the
-/// assessed instances of the latest scan, and the result.
+/// assessed instances of the latest scan with what is left out of the
+/// count, and the result.
 pub(crate) struct SizingView {
     pub profile: precip_types::Profile,
     pub assumptions: Assumptions,
-    pub instances: Vec<SizedInstance>,
+    pub inputs: SizingInputs,
     pub result: Sizing,
     pub demand: Vec<WorkloadDemand>,
 }
@@ -18,9 +19,10 @@ pub(crate) struct SizingView {
 impl SizingView {
     pub(crate) fn compute(&mut self) {
         let inputs: Vec<Instance> =
-            self.instances.iter().map(Into::into).collect();
+            self.inputs.instances.iter().map(Into::into).collect();
         self.result = Sizing::new(&self.profile, &inputs, &self.assumptions);
-        self.demand = WorkloadDemand::by_pair(&self.instances);
+        self.demand =
+            WorkloadDemand::by_pair(&self.inputs.instances, &self.result);
     }
 }
 

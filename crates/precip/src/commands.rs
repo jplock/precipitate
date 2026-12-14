@@ -11,7 +11,9 @@ use serde::de::DeserializeOwned;
 use crate::cli::{Cli, ExportWhat, PairArgs, ScanArgs, SizingArgs};
 use crate::schedule::today;
 use crate::{init_tracing, print_line};
-use precip_engine::sizing::{Fit, Instance, Sizing, WorkloadDemand};
+use precip_engine::sizing::{
+    Assumptions, Fit, Instance, Outcome, Sizing, WorkloadDemand,
+};
 use precip_types::scan::TargetStatus;
 
 /// Where the command works: the workspaces directory and the database
@@ -605,15 +607,41 @@ pub(crate) async fn history(env: &Env, pair: &PairArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The sizing assumptions, refused when they could not describe a rack
+/// that can be bought.
+fn checked_assumptions(
+    sizing: &SizingArgs,
+    profile: &precip_types::Profile,
+) -> anyhow::Result<Assumptions> {
+    anyhow::ensure!(
+        sizing.growth.is_finite() && sizing.growth > 0.0,
+        "--growth must be more than 0"
+    );
+    anyhow::ensure!(
+        sizing.threshold > 0.0 && sizing.threshold <= 1.0,
+        "--threshold must be more than 0 and at most 1"
+    );
+    anyhow::ensure!(
+        sizing.headroom < profile.sleds_per_rack,
+        "--headroom must be less than the {} sleds in a {} rack",
+        profile.sleds_per_rack,
+        profile.name
+    );
+    Ok(sizing.assumptions())
+}
+
 pub(crate) async fn size(env: &Env, sizing: &SizingArgs) -> anyhow::Result<()> {
     init_tracing();
     let store = env.store("size").await?;
     let latest = latest_scan(&store).await?;
     let profile = choose_profile(&store, sizing.profile.clone()).await?;
-    let assumptions = sizing.assumptions();
-    let instances = store.sized_instances(&latest.id, &profile).await?;
-    let inputs: Vec<Instance> = instances.iter().map(Into::into).collect();
-    let result = Sizing::new(&profile, &inputs, &assumptions);
+    let assumptions = checked_assumptions(sizing, &profile)?;
+    let inputs = store.sizing_inputs(&latest.id, &profile).await?;
+    let instances = &inputs.instances;
+    let engine_inputs: Vec<Instance> =
+        instances.iter().map(Into::into).collect();
+    let result = Sizing::new(&profile, &engine_inputs, &assumptions);
+    let outcomes = result.outcomes();
     let cap = result.sled_capacity;
 
     out!(
@@ -622,34 +650,68 @@ pub(crate) async fn size(env: &Env, sizing: &SizingArgs) -> anyhow::Result<()> {
         profile.oxide_release,
         profile.sleds_per_rack
     );
+    out!("assumptions:");
     out!(
-        "assumptions: growth x{:.2}, threshold {:.0}%, N+{} per rack",
-        sizing.growth,
-        sizing.threshold * 100.0,
-        sizing.headroom
+        "  {:<15} {}",
+        format!("growth x{:.2}", sizing.growth),
+        if sizing.growth == 1.0 {
+            "sized for the estate as scanned; --growth 1.3 sizes for 30% more"
+        } else {
+            "multiplies every instance's vCPU, memory and disk"
+        }
     );
     out!(
-        "usable per sled after threshold: {:.0} vCPU, {:.0} GiB, {:.1} TiB",
+        "  {:<15} share of each sled that is filled; the rest stays free",
+        format!("threshold {:.0}%", sizing.threshold * 100.0)
+    );
+    out!(
+        "  {:<15} spare sleds in every rack, on top of demand",
+        format!("headroom N+{}", sizing.headroom)
+    );
+    out!(
+        "usable per sled at {:.0}%: {:.0} vCPU, {:.0} GiB memory, {:.1} TiB disk",
+        sizing.threshold * 100.0,
         cap.vcpus,
         cap.memory_gib,
         cap.disk_tib
     );
-    out!("");
+    let packed: Vec<_> = instances
+        .iter()
+        .filter(|i| outcomes.of(&i.arn) == Outcome::Packed)
+        .collect();
+    let stopped: Vec<_> = packed.iter().filter(|i| i.stopped).collect();
     out!(
-        "{:<28} {:<8} {:>5} {:>7} {:>9} {:>9}  fit",
+        "basis: each instance's allocated vCPU and memory, one to one; no overcommit, no utilisation data"
+    );
+    if !stopped.is_empty() {
+        out!(
+            "       {} of the {} packed instances are stopped and are sized like the rest ({} vCPU, {} GiB)",
+            stopped.len(),
+            packed.len(),
+            stopped.iter().map(|i| u64::from(i.vcpus)).sum::<u64>(),
+            stopped.iter().map(|i| i.memory_gib).sum::<u64>()
+        );
+    }
+    out!("");
+    out!("packed onto sleds, before growth:");
+    out!(
+        "{:<28} {:<8} {:>5} {:>6} {:>7} {:>9} {:>9}  fit of all instances",
         "workload",
         "env",
         "inst",
+        "packed",
         "vCPU",
         "GiB",
         "disk GiB"
     );
-    for d in WorkloadDemand::by_pair(&instances) {
+    let demand = WorkloadDemand::by_pair(instances, &result);
+    for d in &demand {
         out!(
-            "{:<28} {:<8} {:>5} {:>7} {:>9} {:>9}  {} fit as-is, {} need changes, {} cannot move",
+            "{:<28} {:<8} {:>5} {:>6} {:>7} {:>9} {:>9}  {} fit as-is, {} need changes, {} cannot move",
             d.pair.workload,
             d.pair.environment,
             d.instances,
+            d.packed,
             d.vcpus,
             d.memory_gib,
             d.disk_gib,
@@ -658,27 +720,70 @@ pub(crate) async fn size(env: &Env, sizing: &SizingArgs) -> anyhow::Result<()> {
             d.blocked
         );
     }
+    out!(
+        "{:<28} {:<8} {:>5} {:>6} {:>7} {:>9} {:>9}",
+        "total",
+        "",
+        demand.iter().map(|d| d.instances).sum::<usize>(),
+        demand.iter().map(|d| d.packed).sum::<usize>(),
+        demand.iter().map(|d| d.vcpus).sum::<u64>(),
+        demand.iter().map(|d| d.memory_gib).sum::<u64>(),
+        demand.iter().map(|d| d.disk_gib).sum::<u64>()
+    );
     out!("");
     out!(
-        "compute sleds {}   storage sleds {}   bound by {:?}",
+        "sleds needed for compute: {}   for storage: {} (total disk over usable disk per sled)   {}",
         result.compute_sleds,
         result.storage_sleds,
-        result.bound
+        result.bound_text()
     );
-    out!(
-        "sleds {} (including N+{})   racks {}   spare slots {}",
-        result.sleds,
-        sizing.headroom,
-        result.racks,
-        result.spare_sleds
-    );
-    if !result.not_sized.is_empty() {
-        out!("not sized (disposition): {}", result.not_sized.len());
+    out!("{}", result.headline());
+    if !result.is_complete() {
+        out!(
+            "LOWER BOUND: {} instances that can move are not in this count; see below",
+            result.unknown_size.len() + result.oversized.len()
+        );
+    }
+
+    let listed = |outcome: Outcome| {
+        let outcomes = &outcomes;
+        instances.iter().filter(move |i| outcomes.of(&i.arn) == outcome)
+    };
+    if !result.unknown_size.is_empty() {
+        out!("");
+        out!(
+            "not in the count, no known size ({}): the scan has no vCPU or memory for the instance type",
+            result.unknown_size.len()
+        );
+        for i in listed(Outcome::NoKnownSize) {
+            out!("  {} ({})", i.name, i.instance_type);
+        }
+    }
+    if !result.oversized.is_empty() {
+        out!("");
+        out!(
+            "not in the count, larger than one sled at this growth and threshold ({}):",
+            result.oversized.len()
+        );
+        for i in listed(Outcome::TooLarge) {
+            out!(
+                "  {} ({}): {:.0} vCPU, {:.0} GiB after growth; a sled holds {:.0} vCPU, {:.0} GiB",
+                i.name,
+                i.instance_type,
+                f64::from(i.vcpus) * assumptions.growth_factor,
+                i.memory_gib as f64 * assumptions.growth_factor,
+                cap.vcpus,
+                cap.memory_gib
+            );
+        }
     }
     if !result.excluded.is_empty() {
         out!("");
-        out!("cannot move as they are ({}):", result.excluded.len());
-        for i in instances.iter().filter(|i| result.excluded.contains(&i.arn)) {
+        out!(
+            "not in the count, cannot move as they are ({}):",
+            result.excluded.len()
+        );
+        for i in listed(Outcome::CannotMove) {
             out!(
                 "  {} ({} {}): {}",
                 i.name,
@@ -686,6 +791,22 @@ pub(crate) async fn size(env: &Env, sizing: &SizingArgs) -> anyhow::Result<()> {
                 i.architecture,
                 i.findings_text()
             );
+        }
+    }
+    if !inputs.not_sized.is_empty() {
+        out!("");
+        out!("not in the count, strategy is not sized:");
+        for n in &inputs.not_sized {
+            out!("  {:<11} {}", n.disposition, n.summary());
+        }
+    }
+    if !inputs.not_counted.is_empty() {
+        out!("");
+        out!(
+            "also not in the count: only instances and their attached disks are sized"
+        );
+        for line in inputs.not_counted.lines() {
+            out!("  {line}");
         }
     }
     let remediations: Vec<_> =
@@ -744,21 +865,22 @@ pub(crate) async fn export(
         (ExportWhat::Sizing, "csv" | "json") => {
             let profile =
                 choose_profile(&store, sizing.profile.clone()).await?;
-            let assumptions = sizing.assumptions();
-            let instances = store.sized_instances(&latest.id, &profile).await?;
+            let assumptions = checked_assumptions(sizing, &profile)?;
+            let inputs = store.sizing_inputs(&latest.id, &profile).await?;
+            let engine_inputs: Vec<Instance> =
+                inputs.instances.iter().map(Into::into).collect();
+            let result = Sizing::new(&profile, &engine_inputs, &assumptions);
             if format == "csv" {
-                export::sizing_csv(&instances)
+                export::sizing_csv(&inputs.instances, &result)
             } else {
-                let inputs: Vec<Instance> =
-                    instances.iter().map(Into::into).collect();
-                let result = Sizing::new(&profile, &inputs, &assumptions);
-                let demand = WorkloadDemand::by_pair(&instances);
+                let demand =
+                    WorkloadDemand::by_pair(&inputs.instances, &result);
                 export::sizing_json(
                     &profile,
                     &assumptions,
                     &result,
                     &demand,
-                    &instances,
+                    &inputs,
                 )?
             }
         }

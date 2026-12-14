@@ -8,7 +8,7 @@ use crate::schema::{
     WorkloadEnvironments, WorkloadMembers, WorkloadOverrides, Workloads,
 };
 use crate::{DbError, Store};
-use precip_engine::sizing::inputs::{self, SizedInstance};
+use precip_engine::sizing::inputs::{self, SizingInputs};
 use precip_engine::{group, terraform};
 use precip_types::{
     Arn, Disposition, GroupingConfig, MemberMap, PairKey, WorkloadMember,
@@ -738,19 +738,20 @@ impl Store {
             .collect()
     }
 
-    /// Instances of sized pairs at a scan, with type and volume data
-    /// resolved and fit assessed against `profile`.
-    pub async fn sized_instances(
+    /// What sizing works from at a scan: the instances of sized pairs,
+    /// with type and volume data resolved and fit assessed against
+    /// `profile`, and what is left out of the count.
+    pub async fn sizing_inputs(
         &self,
         scan_id: &str,
         profile: &precip_types::Profile,
-    ) -> Result<Vec<SizedInstance>, DbError> {
+    ) -> Result<SizingInputs, DbError> {
         let seq = self.seq_of(scan_id).await?;
         let resources = self.live_resources(seq).await?;
         let relationships = self.live_relationships(seq).await?;
         let members = self.members(scan_id).await?;
         let dispositions = self.pair_dispositions().await?;
-        Ok(inputs::sized_instances(
+        Ok(inputs::sizing_inputs(
             &resources,
             &relationships,
             &members,

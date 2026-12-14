@@ -2,7 +2,9 @@
 //! JSON for other programs, and an iCalendar feed of the migration dates.
 
 use precip_engine::schedule::Schedule;
-use precip_engine::sizing::inputs::SizedInstance;
+use precip_engine::sizing::inputs::{
+    NotCounted, NotSized, SizedInstance, SizingInputs,
+};
 use precip_engine::sizing::{Assumptions, Sizing, WorkloadDemand};
 use precip_types::Profile;
 
@@ -62,8 +64,10 @@ pub fn workloads_json(
     serde_json::to_string_pretty(rows)
 }
 
-/// One row per instance, with how it fits.
-pub fn sizing_csv(instances: &[SizedInstance]) -> String {
+/// One row per instance, with how it fits and whether it is in the sled
+/// count of `result`.
+pub fn sizing_csv(instances: &[SizedInstance], result: &Sizing) -> String {
+    let outcomes = result.outcomes();
     csv(
         &[
             "workload",
@@ -76,7 +80,9 @@ pub fn sizing_csv(instances: &[SizedInstance]) -> String {
             "memory_gib",
             "disk_gib",
             "volumes",
+            "stopped",
             "fit",
+            "in_sled_count",
             "account_id",
             "region",
             "arn",
@@ -95,7 +101,9 @@ pub fn sizing_csv(instances: &[SizedInstance]) -> String {
                     i.memory_gib.to_string(),
                     i.disk_gib.to_string(),
                     i.volumes.to_string(),
+                    i.stopped.to_string(),
                     i.fit.to_string(),
+                    outcomes.of(&i.arn).as_str().to_string(),
                     i.account_id.to_string(),
                     i.region.to_string(),
                     i.arn.to_string(),
@@ -110,7 +118,12 @@ struct SizingReport<'a> {
     profile: &'a Profile,
     assumptions: &'a Assumptions,
     result: &'a Sizing,
+    /// Whether every instance that can move is in the count. When
+    /// false, the sled and rack counts are a lower bound.
+    complete: bool,
     by_workload: &'a [WorkloadDemand],
+    not_sized_by_strategy: &'a [NotSized],
+    not_counted: &'a NotCounted,
     instances: &'a [SizedInstance],
 }
 
@@ -119,14 +132,17 @@ pub fn sizing_json(
     assumptions: &Assumptions,
     result: &Sizing,
     by_workload: &[WorkloadDemand],
-    instances: &[SizedInstance],
+    inputs: &SizingInputs,
 ) -> Result<String, serde_json::Error> {
     serde_json::to_string_pretty(&SizingReport {
         profile,
         assumptions,
         result,
+        complete: result.is_complete(),
         by_workload,
-        instances,
+        not_sized_by_strategy: &inputs.not_sized,
+        not_counted: &inputs.not_counted,
+        instances: &inputs.instances,
     })
 }
 

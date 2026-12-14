@@ -184,7 +184,7 @@ impl App {
                 export::workloads_json(&self.workloads)?
             }
             (ExportKind::Sizing, "csv") => match &self.sizing {
-                Some(v) => export::sizing_csv(&v.instances),
+                Some(v) => export::sizing_csv(&v.inputs.instances, &v.result),
                 None => return Ok(()),
             },
             (ExportKind::Sizing, "json") => match &self.sizing {
@@ -193,7 +193,7 @@ impl App {
                     &v.assumptions,
                     &v.result,
                     &v.demand,
-                    &v.instances,
+                    &v.inputs,
                 )?,
                 None => return Ok(()),
             },

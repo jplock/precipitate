@@ -1424,7 +1424,7 @@ async fn two_versions_of_one_arn_at_a_scan_are_refused() {
     );
     let profile = BuiltinProfile::Gen1.profile().unwrap();
     assert!(
-        store.sized_instances("s2", &profile).await.is_err(),
+        store.sizing_inputs("s2", &profile).await.is_err(),
         "sizing refuses to count the instance twice"
     );
 }
@@ -1496,7 +1496,7 @@ async fn sizing_refuses_a_scan_with_an_unplaced_instance() {
         .record_scan(&scan("s1", 1, vec![instance(I1, "m6i.large")]))
         .await
         .unwrap();
-    let err = store.sized_instances("s1", &profile).await.unwrap_err();
+    let err = store.sizing_inputs("s1", &profile).await.unwrap_err();
     assert_eq!(
         err.to_string(),
         format!(
@@ -1505,7 +1505,7 @@ async fn sizing_refuses_a_scan_with_an_unplaced_instance() {
     );
 
     store.group_scan("s1", &GroupingConfig::default()).await.unwrap();
-    assert!(store.sized_instances("s1", &profile).await.is_ok());
+    assert!(store.sizing_inputs("s1", &profile).await.is_ok());
 }
 
 #[tokio::test]

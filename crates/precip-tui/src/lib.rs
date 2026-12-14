@@ -293,13 +293,13 @@ impl App {
         self.sizing = match self.scans.first() {
             Some(s) => match builtin.profile().ok() {
                 Some(profile) => {
-                    let instances =
-                        rt.block_on(store.sized_instances(&s.id, &profile))?;
+                    let inputs =
+                        rt.block_on(store.sizing_inputs(&s.id, &profile))?;
                     let result = Sizing::new(&profile, &[], &assumptions);
                     let mut view = SizingView {
                         profile,
                         assumptions,
-                        instances,
+                        inputs,
                         result,
                         demand: Vec::new(),
                     };
