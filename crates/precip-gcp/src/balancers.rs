@@ -87,7 +87,13 @@ pub(crate) fn assemble(ctx: &Batch) -> Collected {
     // A group can sit behind more than one backend service.
     let mut groups: BTreeMap<Arn, (Vec<String>, Option<String>)> =
         BTreeMap::new();
-    for service in inv.of_types(&[BACKEND_SERVICE, REGION_BACKEND_SERVICE]) {
+    // In id order, since the asset listing promises none: a group's
+    // balancers are listed, and its protocol taken, in the order the
+    // services are visited.
+    let mut services: Vec<&Asset> =
+        inv.of_types(&[BACKEND_SERVICE, REGION_BACKEND_SERVICE]).collect();
+    services.sort_by(|a, b| a.name.cmp(&b.name));
+    for service in services {
         let d = &service.resource.data;
         let arn = rid(&service.name);
         out.resources.push(ctx.resource(

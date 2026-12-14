@@ -176,6 +176,8 @@ impl Listed {
             ));
         }
 
+        // Each table's subnets are sorted below: the subnet listing
+        // promises no order.
         let mut subnets_of_table: HashMap<String, Vec<String>> = HashMap::new();
         for s in live(&self.subnets) {
             let Some(id) = str_at(&s, "/id") else { continue };
@@ -282,8 +284,14 @@ impl Listed {
                     name: str_at(&rt, "/displayName"),
                     network_id: str_at(&rt, "/vcnId"),
                     main: default_tables.contains_key(&id),
-                    subnets:
-                        subnets_of_table.get(&id).cloned().unwrap_or_default(),
+                    subnets: {
+                        let mut subnets = subnets_of_table
+                            .get(&id)
+                            .cloned()
+                            .unwrap_or_default();
+                        subnets.sort_unstable();
+                        subnets
+                    },
                     routes,
                 }),
             ));

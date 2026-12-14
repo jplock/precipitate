@@ -319,7 +319,13 @@ pub(crate) fn assemble(ctx: &Batch) -> Collected {
             routes.entry(rid(&n)).or_default().push(r);
         }
     }
-    for (network, members) in routes {
+    // The asset listing promises no order, so the lists built from many
+    // assets are put in one: a network's subnets and routes by id.
+    for subnets in subnets_of.values_mut() {
+        subnets.sort_unstable();
+    }
+    for (network, mut members) in routes {
+        members.sort_by(|a, b| a.name.cmp(&b.name));
         let Some(first) = members.first() else { continue };
         let id = format!("{network}/routes");
         out.resources.push(
