@@ -96,6 +96,7 @@ const NIC_QUERY: &str = "resources
 | project id,
     vmId = tostring(properties.virtualMachine.id),
     nsgId = tostring(properties.networkSecurityGroup.id),
+    primary = tobool(properties.primary),
     ipConfigurations = properties.ipConfigurations";
 
 fn disk_query() -> String {
@@ -173,12 +174,15 @@ pub(crate) struct ScaleSetRow {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct NicConfig {
+    pub name: String,
     pub properties: NicConfigProperties,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct NicConfigProperties {
+    /// Whether instances take this interface as their primary one.
+    pub primary: Option<bool>,
     pub network_security_group: Option<Ref>,
     pub ip_configurations: Vec<IpConfig>,
 }
@@ -189,6 +193,9 @@ pub(crate) struct NicRow {
     pub id: String,
     pub vm_id: String,
     pub nsg_id: String,
+    /// Whether this is its virtual machine's primary interface. Azure
+    /// may leave it unset on a machine with one interface.
+    pub primary: Option<bool>,
     pub ip_configurations: Vec<IpConfig>,
 }
 
@@ -201,6 +208,8 @@ pub(crate) struct IpConfig {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct IpConfigProperties {
+    /// Whether this is its interface's primary address.
+    pub primary: Option<bool>,
     pub subnet: Option<Ref>,
     #[serde(rename = "publicIPAddress")]
     pub public_ip_address: Option<Ref>,
@@ -254,6 +263,11 @@ pub(crate) struct Rows {
     pub images: Vec<ImageRow>,
 }
 
+/// Whether Azure marked an interface or address as the primary one.
+fn is_primary(flag: Option<bool>) -> bool {
+    flag == Some(true)
+}
+
 /// What an instance's network interfaces say about it.
 #[derive(Debug, Default)]
 struct Wiring {
@@ -264,8 +278,13 @@ struct Wiring {
 }
 
 impl Wiring {
+    /// Add one interface. Interfaces are added primary first, and each
+    /// one's primary address comes before its others, so the first
+    /// subnet and the first public address are the primary ones.
     fn add(&mut self, nsg: Option<Arn>, configs: &[IpConfig]) {
         self.security_groups.extend(nsg);
+        let mut configs: Vec<&IpConfig> = configs.iter().collect();
+        configs.sort_by_key(|c| !is_primary(c.properties.primary));
         for c in configs {
             let p = &c.properties;
             if let Some(s) = p.subnet.as_ref().and_then(Ref::rid) {
@@ -357,7 +376,19 @@ impl Rows {
         for vm in &self.vms {
             let arn = rid(&vm.base.id);
             let mut wiring = Wiring::default();
-            for nic in vm.nics.iter().filter_map(|n| nics.get(&rid(&n.id))) {
+            // The primary interface first, by Azure's own flag, then the
+            // rest by id: the order Azure lists them in means nothing.
+            let mut own: Vec<(Arn, &NicRow)> = vm
+                .nics
+                .iter()
+                .map(|n| rid(&n.id))
+                .filter_map(|id| nics.get(&id).map(|nic| (id, *nic)))
+                .collect();
+            own.sort_by(|a, b| {
+                (!is_primary(a.1.primary), &a.0)
+                    .cmp(&(!is_primary(b.1.primary), &b.0))
+            });
+            for (_, nic) in own {
                 wiring.add(
                     text(&nic.nsg_id).map(|g| rid(&g)),
                     &nic.ip_configurations,
@@ -406,7 +437,12 @@ impl Rows {
             let set_id = parent(arn.as_str(), "virtualmachines").map(Arn::from);
             let set = set_id.as_ref().and_then(|id| sets.get(id));
             let mut wiring = Wiring::default();
-            for c in set.into_iter().flat_map(|s| &s.nic_configs) {
+            let mut configs: Vec<&NicConfig> =
+                set.into_iter().flat_map(|s| &s.nic_configs).collect();
+            configs.sort_by_key(|c| {
+                (!is_primary(c.properties.primary), c.name.as_str())
+            });
+            for c in configs {
                 let nsg = c
                     .properties
                     .network_security_group
@@ -649,6 +685,72 @@ mod tests {
             .collect();
         v.sort();
         v
+    }
+
+    /// The primary interface, and its primary address, decide a VM's
+    /// network and public address wherever Azure lists them.
+    #[test]
+    fn a_vm_takes_its_network_from_its_primary_interface() {
+        let subnet = |name: &str| serde_json::json!({"id": format!("{SUB}/Microsoft.Network/virtualNetworks/{name}-vnet/subnets/{name}")});
+        let ip = |name: &str| serde_json::json!({"id": format!("{SUB}/Microsoft.Network/publicIPAddresses/{name}")});
+        let nic = |name: &str, primary: Option<bool>| -> NicRow {
+            row(serde_json::json!({
+                "id": format!("{SUB}/Microsoft.Network/networkInterfaces/{name}"),
+                "primary": primary,
+                "ipConfigurations": [
+                    {"properties": {"subnet": subnet(name), "publicIPAddress": ip(&format!("{name}-second"))}},
+                    {"properties": {"primary": true, "subnet": subnet(name), "publicIPAddress": ip(&format!("{name}-first"))}},
+                ],
+            }))
+        };
+        let address = |name: &str, value: &str| -> PublicIpRow {
+            row(serde_json::json!({
+                "id": format!("{SUB}/Microsoft.Network/publicIPAddresses/{name}"),
+                "name": name, "location": "eastus", "subscriptionId": "S1",
+                "ipAddress": value,
+            }))
+        };
+        let mut rows = rows();
+        rows.vms[0].nics = ["a-mgmt", "b-data", "c-front"]
+            .iter()
+            .map(|n| Ref {
+                id: format!("{SUB}/Microsoft.Network/networkInterfaces/{n}"),
+            })
+            .collect();
+        rows.nics = vec![
+            nic("a-mgmt", Some(false)),
+            nic("c-front", Some(true)),
+            nic("b-data", None),
+        ];
+        rows.public_ips = vec![
+            address("a-mgmt-first", "20.0.0.1"),
+            address("c-front-second", "20.0.0.2"),
+            address("c-front-first", "20.0.0.3"),
+        ];
+        let out = rows.assemble();
+        let vm =
+            lower(&format!("{SUB}/Microsoft.Compute/virtualMachines/web-1"));
+        let r = out.resources.iter().find(|r| r.arn == vm.as_str()).unwrap();
+        let Body::Instance(i) = &r.body else { panic!("not an instance") };
+        let names: Vec<&str> =
+            i.subnets.iter().filter_map(|s| s.rsplit('/').next()).collect();
+        assert_eq!(
+            names,
+            ["c-front", "a-mgmt", "b-data"],
+            "the primary interface first, then the rest by id"
+        );
+        assert!(
+            i.network_id
+                .as_deref()
+                .is_some_and(|n| n.ends_with("c-front-vnet")),
+            "{:?}",
+            i.network_id
+        );
+        assert_eq!(
+            i.public_ip.as_deref(),
+            Some("20.0.0.3"),
+            "the primary interface's primary address"
+        );
     }
 
     #[test]

@@ -236,8 +236,19 @@ pub(crate) fn assemble(ctx: &Pair, f: &Fetched) -> Collected {
                 str_at(v, "/instanceId").as_deref() == Some(id.as_str())
             })
             .collect();
+        // The primary interface first, by OCI's own flag on the VNIC,
+        // then by physical NIC and id: the order attachments are listed
+        // in means nothing.
         own.sort_by_key(|v| {
-            v.get("nicIndex").and_then(Value::as_i64).unwrap_or(0)
+            let vnic = str_at(v, "/vnicId");
+            let primary = vnic
+                .as_ref()
+                .and_then(|id| f.vnic_details.get(id))
+                .and_then(|d| d.get("isPrimary"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let index = v.get("nicIndex").and_then(Value::as_i64).unwrap_or(0);
+            (!primary, index, vnic)
         });
         let subnets: Vec<String> =
             own.iter().filter_map(|v| str_at(v, "/subnetId")).collect();
@@ -488,6 +499,24 @@ mod tests {
                 }
             })
             .unwrap_or_else(|| panic!("no type {name}"))
+    }
+
+    /// OCI's own flag names the primary interface, whatever its index or
+    /// place in the listing.
+    #[test]
+    fn an_instance_takes_its_network_from_its_primary_interface() {
+        let mut f = fetched();
+        f.subnets
+            .insert("s.app".into(), serde_json::json!({"vcnId": "vcn.app"}));
+        f.vnic_details.insert(
+            "vnic.2".into(),
+            serde_json::json!({"isPrimary": true, "publicIp": "129.9.9.9"}),
+        );
+        let out = assemble(&pair(), &f);
+        let i = instance(&out, "i.web");
+        assert_eq!(i.subnets, ["s.app", "s.web"]);
+        assert_eq!(i.network_id.as_deref(), Some("vcn.app"));
+        assert_eq!(i.public_ip.as_deref(), Some("129.9.9.9"));
     }
 
     #[test]
