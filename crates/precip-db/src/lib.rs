@@ -30,6 +30,7 @@ pub use workloads::{
 
 use camino::Utf8Path;
 use precip_engine::schedule::UnknownWeekday;
+use precip_engine::sizing::inputs::Unplaced;
 use sqlx::migrate::Migrator;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 
@@ -56,7 +57,7 @@ pub enum DbError {
     #[error(transparent)]
     DuplicateArn(#[from] precip_types::DuplicateArn),
     #[error(transparent)]
-    Unplaced(#[from] precip_engine::sizing::inputs::Unplaced),
+    Unplaced(#[from] Unplaced),
 }
 
 #[derive(Debug, Clone)]
