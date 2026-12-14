@@ -1376,11 +1376,22 @@ async fn a_repeated_arn_is_folded_when_identical_and_counted_when_not() {
     );
     let live = store.live_resources(1).await.unwrap();
     assert_eq!(live.len(), 2);
-    assert_eq!(
-        live.get(I2).and_then(type_of),
-        Some("t3.micro"),
-        "the first resource under the ARN is the one kept"
-    );
+    let kept = live.get(I2).and_then(type_of).map(str::to_string);
+
+    // The same two resources arriving the other way round keep the same
+    // one.
+    let other = memory_store().await;
+    other
+        .record_scan(&scan(
+            "s1",
+            1,
+            vec![instance(I2, "t3.large"), instance(I2, "t3.micro")],
+        ))
+        .await
+        .unwrap();
+    let live = other.live_resources(1).await.unwrap();
+    assert_eq!(live.get(I2).and_then(type_of), kept.as_deref());
+    assert_eq!(kept.as_deref(), Some("t3.large"));
 }
 
 #[tokio::test]

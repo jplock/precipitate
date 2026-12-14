@@ -76,6 +76,13 @@ pub(crate) fn content_hash(
     Ok(hex::encode(h.finalize()))
 }
 
+/// Orders two different resources that share an ARN, so the one kept is
+/// the same whatever order a scan collected them in: by account, then
+/// region, then their whole serialised content.
+fn conflict_rank(r: &Resource) -> Result<(&str, &str, String), DbError> {
+    Ok((r.account_id.as_str(), r.region.as_str(), serde_json::to_string(r)?))
+}
+
 /// The latest version row of one ARN.
 pub(crate) struct Current {
     version: i64,
@@ -239,9 +246,11 @@ impl Store {
         // The same ARN can arrive more than once in one scan: instance
         // type rows carry no account, so every account reports them. An
         // identical repeat is the same resource and is folded. A repeat
-        // that differs is two resources under one ARN: the first is kept,
-        // and the other is counted, because it is missing from everything
-        // computed from this scan.
+        // that differs is two resources under one ARN: one is kept and
+        // the other is counted, because it is missing from everything
+        // computed from this scan. Which is kept does not depend on the
+        // order they arrived in, which follows whichever account or
+        // region answered first.
         let mut stats = ScanStats { seq, ..Default::default() };
         let mut resources: BTreeMap<&str, &Resource> = BTreeMap::new();
         let mut repeats = 0usize;
@@ -253,7 +262,10 @@ impl Store {
                 Entry::Occupied(kept) if *kept.get() == r => {
                     repeats += 1;
                 }
-                Entry::Occupied(_) => {
+                Entry::Occupied(mut kept) => {
+                    if conflict_rank(r)? < conflict_rank(kept.get())? {
+                        kept.insert(r);
+                    }
                     stats.conflicts += 1;
                     tracing::debug!(
                         arn = %r.arn,

@@ -279,7 +279,13 @@ impl Store {
                 ScheduleDependencies::OnWorkload,
                 ScheduleDependencies::OnEnvironment,
             ])
-            .from(ScheduleDependencies::Table))
+            .from(ScheduleDependencies::Table)
+            // A pair's dependencies are checked and reported in this
+            // order, so it is fixed rather than left to the row order.
+            .order_by(ScheduleDependencies::Workload, Order::Asc)
+            .order_by(ScheduleDependencies::Environment, Order::Asc)
+            .order_by(ScheduleDependencies::OnWorkload, Order::Asc)
+            .order_by(ScheduleDependencies::OnEnvironment, Order::Asc))
         .bound()
         .fetch_all(&mut *conn)
         .await?

@@ -123,7 +123,10 @@ impl Store {
                     WorkloadEnvironments::Workload,
                     WorkloadEnvironments::Environment,
                 ])
-                .from(WorkloadEnvironments::Table))
+                .from(WorkloadEnvironments::Table)
+                // History rows are written in this order.
+                .order_by(WorkloadEnvironments::Workload, Order::Asc)
+                .order_by(WorkloadEnvironments::Environment, Order::Asc))
             .bound()
             .fetch_all(&mut *conn)
             .await?;
@@ -694,7 +697,10 @@ impl Store {
                 })
             })
             .collect::<Result<_, DbError>>()?;
-        out.sort_by(|a, b| (&a.kind, &a.name).cmp(&(&b.kind, &b.name)));
+        // The ARN settles resources of one kind that share a name.
+        out.sort_by(|a, b| {
+            (&a.kind, &a.name, &a.arn).cmp(&(&b.kind, &b.name, &b.arn))
+        });
         Ok(out)
     }
 
