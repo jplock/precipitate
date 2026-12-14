@@ -7,7 +7,7 @@ use crate::schema::{
 };
 use precip_engine::schedule::{Blackout, Schedule, Slot, Weekdays};
 use precip_engine::sizing::profiles::BuiltinProfile;
-use precip_types::body::Instance;
+use precip_types::body::{Instance, LoadBalancer};
 use precip_types::scan::{
     Edge, Relationship, Resource, ResourceKind, ScanTarget, TargetStatus,
 };
@@ -1506,4 +1506,36 @@ async fn sizing_refuses_a_scan_with_an_unplaced_instance() {
 
     store.group_scan("s1", &GroupingConfig::default()).await.unwrap();
     assert!(store.sized_instances("s1", &profile).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_list_in_another_order_is_the_same_resource() {
+    let store = memory_store().await;
+    let lb = "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/shop/1";
+    let balancer = |groups: &[&str]| Resource {
+        arn: lb.into(),
+        account_id: "123456789012".into(),
+        region: "us-east-1".into(),
+        tags: BTreeMap::new(),
+        body: precip_types::Body::LoadBalancer(LoadBalancer {
+            security_groups: groups.iter().map(|g| g.to_string()).collect(),
+            ..Default::default()
+        }),
+    };
+    store
+        .record_scan(&scan("s1", 1, vec![balancer(&["sg-b", "sg-a"])]))
+        .await
+        .unwrap();
+    let s2 = store
+        .record_scan(&scan("s2", 2, vec![balancer(&["sg-a", "sg-b"])]))
+        .await
+        .unwrap();
+    assert_eq!(s2, ScanStats { seq: 2, unchanged: 1, ..Default::default() });
+    let live = store.live_resources(2).await.unwrap();
+    let Some(precip_types::Body::LoadBalancer(b)) =
+        live.get(lb).map(|r| &r.body)
+    else {
+        panic!("no load balancer");
+    };
+    assert_eq!(b.security_groups, ["sg-a", "sg-b"]);
 }

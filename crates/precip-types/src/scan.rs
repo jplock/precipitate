@@ -279,6 +279,40 @@ mod tests {
     }
 
     #[test]
+    fn lists_without_an_order_are_sorted_and_interfaces_are_left() {
+        let mut table = Body::RouteTable(body::RouteTable {
+            subnets: vec!["s-b".into(), "s-a".into()],
+            routes: vec![
+                body::Route {
+                    destination: Some("10.9.0.0/16".into()),
+                    ..Default::default()
+                },
+                body::Route {
+                    destination: Some("10.1.0.0/16".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        table.normalize();
+        let Body::RouteTable(t) = &table else { panic!("not a table") };
+        assert_eq!(t.subnets, ["s-a", "s-b"]);
+        assert_eq!(
+            t.routes[0].destination.as_deref(),
+            Some("10.1.0.0/16"),
+            "routes are matched by prefix, so their order is ours to fix"
+        );
+
+        let mut instance = Body::Instance(body::Instance {
+            subnets: vec!["s-primary".into(), "s-a".into()],
+            ..Default::default()
+        });
+        instance.normalize();
+        let Body::Instance(i) = &instance else { panic!("not an instance") };
+        assert_eq!(i.subnets, ["s-primary", "s-a"], "primary stays first");
+    }
+
+    #[test]
     fn tag_lookup_takes_the_first_present_key() {
         let r = resource(Body::Network(body::Network::default()));
         assert_eq!(r.first_tag(&["Missing", "App"]), Some("shop"));

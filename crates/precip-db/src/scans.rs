@@ -252,9 +252,20 @@ impl Store {
         // order they arrived in, which follows whichever account or
         // region answered first.
         let mut stats = ScanStats { seq, ..Default::default() };
+        // Lists whose order means nothing are sorted first, so a cloud
+        // listing them differently is not a different resource.
+        let normalized: Vec<Resource> = scan
+            .resources
+            .iter()
+            .cloned()
+            .map(|mut r| {
+                r.body.normalize();
+                r
+            })
+            .collect();
         let mut resources: BTreeMap<&str, &Resource> = BTreeMap::new();
         let mut repeats = 0usize;
-        for r in &scan.resources {
+        for r in &normalized {
             match resources.entry(r.arn.as_str()) {
                 Entry::Vacant(slot) => {
                     slot.insert(r);
