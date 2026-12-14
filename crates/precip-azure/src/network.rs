@@ -373,11 +373,6 @@ fn rules(nsg: &Base, rule: &RuleJson) -> Vec<Resource> {
             .map(String::as_str)
             .chain(ranges.is_empty().then_some("*"))
         {
-            let id = if count == 1 {
-                base_id.clone()
-            } else {
-                format!("{base_id}#{}", out.len() + 1)
-            };
             let r = body::SecurityGroupRule {
                 group: rid(&nsg.id).to_string(),
                 direction: if outbound {
@@ -396,6 +391,13 @@ fn rules(nsg: &Base, rule: &RuleJson) -> Vec<Resource> {
                 icmp: None,
                 peer: peer.clone(),
                 description: text(&p.description),
+            };
+            // One rule keeps Azure's id. The rules it splits into have
+            // none, so each is named by what it says, not by its place.
+            let id = if count == 1 {
+                base_id.clone()
+            } else {
+                format!("{base_id}#{}", r.content_key())
             };
             out.push(child(nsg, &id, Body::SecurityGroupRule(r)));
         }

@@ -102,29 +102,29 @@ fn rules(firewall: &Arn, d: &Value) -> Vec<(String, body::SecurityGroupRule)> {
     let count = expanded.len();
     let mut out = Vec::new();
     for (action, protocol, range, peer) in expanded {
+        let rule = body::SecurityGroupRule {
+            group: firewall.to_string(),
+            direction: if egress {
+                TrafficDirection::Outbound
+            } else {
+                TrafficDirection::Inbound
+            },
+            action,
+            priority: i32_at(d, "/priority").or(Some(DEFAULT_PRIORITY)),
+            protocol,
+            ports: range,
+            icmp: None,
+            peer: peer.clone(),
+            description: str_at(d, "/description"),
+        };
+        // One rule keeps the firewall's id. The rules it splits into
+        // have none, so each is named by what it says, not by its place.
         let id = if count == 1 {
             firewall.to_string()
         } else {
-            format!("{firewall}#{}", out.len() + 1)
+            format!("{firewall}#{}", rule.content_key())
         };
-        out.push((
-            id,
-            body::SecurityGroupRule {
-                group: firewall.to_string(),
-                direction: if egress {
-                    TrafficDirection::Outbound
-                } else {
-                    TrafficDirection::Inbound
-                },
-                action,
-                priority: i32_at(d, "/priority").or(Some(DEFAULT_PRIORITY)),
-                protocol,
-                ports: range,
-                icmp: None,
-                peer: peer.clone(),
-                description: str_at(d, "/description"),
-            },
-        ));
+        out.push((id, rule));
     }
     out
 }
@@ -583,7 +583,8 @@ mod tests {
         assert_eq!(got[0].1.peer, Peer::Tag("lb".into()));
         assert_eq!(got[1].1.peer, Peer::ServiceAccount("a@x".into()));
         assert_eq!(got[0].1.ports, Some((8000, 8080)));
-        assert_eq!(got[0].0, "fw#1");
+        assert_eq!(got[0].0, format!("fw#{}", got[0].1.content_key()));
+        assert_ne!(got[0].0, got[1].0, "each split rule has its own name");
         let one = rules(
             &Arn::from("fw"),
             &serde_json::json!({

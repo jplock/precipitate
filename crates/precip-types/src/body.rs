@@ -448,6 +448,24 @@ pub struct SecurityGroupRule {
     pub description: Option<String>,
 }
 
+impl SecurityGroupRule {
+    /// A name for a rule the cloud gives no id of its own: one of the
+    /// rules a single NSG rule or firewall expands into, or an entry of a
+    /// security list. It is made from everything the rule says, so the
+    /// rule keeps its name wherever the cloud lists it and whatever is
+    /// added or removed around it. Two entries that say the same thing
+    /// share a name, as they are one rule to a firewall.
+    pub fn content_key(&self) -> String {
+        use sha2::{Digest, Sha256};
+        // Serialising this struct cannot fail: it holds only strings,
+        // numbers and enums of those.
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        let mut key = hex::encode(Sha256::digest(bytes));
+        key.truncate(12);
+        key
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TrafficDirection {

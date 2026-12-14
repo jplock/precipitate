@@ -313,6 +313,27 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_without_an_id_is_named_by_what_it_says() {
+        let rule = |ports| body::SecurityGroupRule {
+            group: "sg".into(),
+            direction: body::TrafficDirection::Inbound,
+            action: body::RuleAction::Allow,
+            priority: Some(100),
+            protocol: body::Protocol::Tcp,
+            ports,
+            icmp: None,
+            peer: body::Peer::IpNet("10.0.0.0/8".into()),
+            description: None,
+        };
+        let https = rule(Some((443, 443)));
+        assert_eq!(https.content_key(), rule(Some((443, 443))).content_key());
+        assert_ne!(https.content_key(), rule(Some((80, 80))).content_key());
+        // Pinned: a rule's name must not change between releases, or
+        // every such rule would look removed and added again.
+        assert_eq!(https.content_key(), "74adcb9ec295");
+    }
+
+    #[test]
     fn tag_lookup_takes_the_first_present_key() {
         let r = resource(Body::Network(body::Network::default()));
         assert_eq!(r.first_tag(&["Missing", "App"]), Some("shop"));
