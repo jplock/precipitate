@@ -6,6 +6,7 @@ use crate::schema::{
     RelationshipVersions, ResourceVersions, Settings, WorkloadOverrides,
 };
 use precip_engine::schedule::{Blackout, Schedule, Slot, Weekdays};
+use precip_engine::sizing::profiles::BuiltinProfile;
 use precip_types::body::Instance;
 use precip_types::scan::{
     Edge, Relationship, Resource, ResourceKind, ScanTarget, TargetStatus,
@@ -1348,10 +1349,8 @@ fn content_hash_is_lowercase_hex_sha256() {
 }
 
 fn type_of(r: &Resource) -> Option<&str> {
-    match &r.body {
-        precip_types::Body::Instance(i) => i.instance_type.as_deref(),
-        _ => None,
-    }
+    let precip_types::Body::Instance(i) = &r.body else { return None };
+    i.instance_type.as_deref()
 }
 
 #[tokio::test]
@@ -1412,9 +1411,7 @@ async fn two_versions_of_one_arn_at_a_scan_are_refused() {
         err.to_string(),
         format!("resource {I1} has more than one version at scan #2")
     );
-    let profile = precip_engine::sizing::profiles::BuiltinProfile::Gen1
-        .profile()
-        .unwrap();
+    let profile = BuiltinProfile::Gen1.profile().unwrap();
     assert!(
         store.sized_instances("s2", &profile).await.is_err(),
         "sizing refuses to count the instance twice"
