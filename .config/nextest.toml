@@ -3,4 +3,4 @@ fail-fast = true
 
 [profile.ci]
 fail-fast = false
-retries = 1
+retries = 0
