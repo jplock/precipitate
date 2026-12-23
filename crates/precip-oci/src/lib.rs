@@ -42,6 +42,8 @@ pub enum ScanError {
     NoCompartments,
     #[error("no subscribed regions match the selection")]
     NoRegions,
+    #[error("scan task failed: {0}")]
+    Join(String),
 }
 
 /// Which compartments and regions to scan. Saved with each scan so a
@@ -154,17 +156,15 @@ impl Credential {
             let at_once = at_once.clone();
             tasks.spawn(async move {
                 let _permit = at_once.acquire().await;
-                scan_compartment(oci, compartment, &plans, &progress).await
+                let key = (compartment.name.clone(), compartment.id.clone());
+                let scanned =
+                    scan_compartment(oci, compartment, &plans, &progress).await;
+                (key, scanned)
             });
         }
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok(scanned) => scanned.add_to(&mut scan),
-                Err(e) => {
-                    tracing::error!(error = %e, "compartment scan task failed")
-                }
-            }
-        }
+        Scanned::join_into(tasks, &mut scan)
+            .await
+            .map_err(|e| ScanError::Join(e.to_string()))?;
         scan.targets.sort_by(|a, b| {
             (&a.account_id, &a.region).cmp(&(&b.account_id, &b.region))
         });

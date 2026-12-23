@@ -52,6 +52,25 @@ pub struct Scanned {
 }
 
 impl Scanned {
+    /// Wait for every task and record what they found in `scan`, in key
+    /// order whichever finished first. A task that panicked is an error,
+    /// because its targets and resources would otherwise be missing from
+    /// the scan with nothing to show for it.
+    pub async fn join_into<K: Ord + 'static>(
+        mut tasks: tokio::task::JoinSet<(K, Self)>,
+        scan: &mut Scan,
+    ) -> Result<(), tokio::task::JoinError> {
+        let mut done = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            done.push(joined?);
+        }
+        done.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (_, scanned) in done {
+            scanned.add_to(scan);
+        }
+        Ok(())
+    }
+
     /// Record this in the scan it is part of.
     pub fn add_to(self, scan: &mut Scan) {
         scan.targets.extend(self.targets);
@@ -522,8 +541,8 @@ impl<C: Send + Sync + 'static> Collectors<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use precip_types::Region;
     use precip_types::body::Instance;
+    use precip_types::{Provider, Region};
 
     struct Ctx;
 
@@ -780,5 +799,56 @@ mod tests {
                 .count(),
             3
         );
+    }
+
+    fn scanned(id: &str) -> Scanned {
+        Scanned {
+            targets: vec![ScanTarget {
+                account_id: id.into(),
+                region: Region::every(),
+                status: TargetStatus::Scanned,
+            }],
+            collected: Collected {
+                resources: vec![instance(id)],
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn joined_tasks_are_recorded_in_key_order_whichever_finished_first() {
+        let mut scan = Scan::start(Provider::Gcp, "me".to_string());
+        block_on(async {
+            let (first, wait) = tokio::sync::oneshot::channel::<()>();
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(async move {
+                wait.await.unwrap();
+                ("a", scanned("a"))
+            });
+            tasks.spawn(async move {
+                first.send(()).unwrap();
+                ("b", scanned("b"))
+            });
+            Scanned::join_into(tasks, &mut scan).await.unwrap();
+        });
+        let targets: Vec<&str> =
+            scan.targets.iter().map(|t| t.account_id.as_str()).collect();
+        assert_eq!(targets, ["a", "b"]);
+        let arns: Vec<&str> =
+            scan.resources.iter().map(|r| r.arn.as_str()).collect();
+        assert_eq!(arns, ["a", "b"]);
+    }
+
+    #[test]
+    fn a_panicked_task_is_an_error_and_records_nothing() {
+        let mut scan = Scan::start(Provider::Oci, "me".to_string());
+        let err = block_on(async {
+            let mut tasks = tokio::task::JoinSet::new();
+            tasks.spawn(async { ("a", scanned("a")) });
+            tasks.spawn(async { panic!("task bug") });
+            Scanned::join_into(tasks, &mut scan).await.unwrap_err()
+        });
+        assert!(err.is_panic());
+        assert!(scan.targets.is_empty() && scan.resources.is_empty());
     }
 }

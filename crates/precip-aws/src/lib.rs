@@ -209,17 +209,9 @@ impl Credential {
             });
         }
 
-        let mut outcomes = Vec::new();
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok(outcome) => outcomes.push(outcome),
-                Err(e) => return Err(ScanError::Join(e.to_string())),
-            }
-        }
-        outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
-        for (_, scanned) in outcomes {
-            scanned.add_to(&mut scan);
-        }
+        Scanned::join_into(tasks, &mut scan)
+            .await
+            .map_err(|e| ScanError::Join(e.to_string()))?;
 
         Ok(scan.finish())
     }
