@@ -10,6 +10,44 @@ pub struct Holiday {
     pub date: Date,
 }
 
+impl Holiday {
+    /// The United States federal holidays of a year, on the days they are
+    /// observed.
+    pub fn us_federal(year: i16) -> Vec<Self> {
+        vec![
+            Self { name: "New Year's Day", date: observed(date(year, 1, 1)) },
+            Self {
+                name: "Martin Luther King Jr. Day",
+                date: nth_weekday(year, 1, Weekday::Monday, 3),
+            },
+            Self {
+                name: "Presidents' Day",
+                date: nth_weekday(year, 2, Weekday::Monday, 3),
+            },
+            Self {
+                name: "Memorial Day",
+                date: nth_weekday(year, 5, Weekday::Monday, -1),
+            },
+            Self { name: "Juneteenth", date: observed(date(year, 6, 19)) },
+            Self { name: "Independence Day", date: observed(date(year, 7, 4)) },
+            Self {
+                name: "Labor Day",
+                date: nth_weekday(year, 9, Weekday::Monday, 1),
+            },
+            Self {
+                name: "Columbus Day",
+                date: nth_weekday(year, 10, Weekday::Monday, 2),
+            },
+            Self { name: "Veterans Day", date: observed(date(year, 11, 11)) },
+            Self {
+                name: "Thanksgiving",
+                date: nth_weekday(year, 11, Weekday::Thursday, 4),
+            },
+            Self { name: "Christmas Day", date: observed(date(year, 12, 25)) },
+        ]
+    }
+}
+
 /// The `n`th `weekday` of a month, counting from the end when `n` is
 /// negative: -1 is the last. Every rule below names a weekday that every
 /// month has, so the first of the month is never the answer.
@@ -32,47 +70,13 @@ fn observed(d: Date) -> Date {
     }
 }
 
-pub fn us_federal(year: i16) -> Vec<Holiday> {
-    vec![
-        Holiday { name: "New Year's Day", date: observed(date(year, 1, 1)) },
-        Holiday {
-            name: "Martin Luther King Jr. Day",
-            date: nth_weekday(year, 1, Weekday::Monday, 3),
-        },
-        Holiday {
-            name: "Presidents' Day",
-            date: nth_weekday(year, 2, Weekday::Monday, 3),
-        },
-        Holiday {
-            name: "Memorial Day",
-            date: nth_weekday(year, 5, Weekday::Monday, -1),
-        },
-        Holiday { name: "Juneteenth", date: observed(date(year, 6, 19)) },
-        Holiday { name: "Independence Day", date: observed(date(year, 7, 4)) },
-        Holiday {
-            name: "Labor Day",
-            date: nth_weekday(year, 9, Weekday::Monday, 1),
-        },
-        Holiday {
-            name: "Columbus Day",
-            date: nth_weekday(year, 10, Weekday::Monday, 2),
-        },
-        Holiday { name: "Veterans Day", date: observed(date(year, 11, 11)) },
-        Holiday {
-            name: "Thanksgiving",
-            date: nth_weekday(year, 11, Weekday::Thursday, 4),
-        },
-        Holiday { name: "Christmas Day", date: observed(date(year, 12, 25)) },
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn known_2026_dates() {
-        let h = us_federal(2026);
+        let h = Holiday::us_federal(2026);
         let find =
             |n: &str| h.iter().find(|x| x.name == n).map(|x| x.date).unwrap();
         assert_eq!(find("Thanksgiving"), date(2026, 11, 26));

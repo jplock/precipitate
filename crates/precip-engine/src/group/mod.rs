@@ -13,8 +13,8 @@ use precip_types::scan::{
 };
 use precip_types::{
     AccountId, Arn, Body, DuplicateArn, EnvName, GroupingConfig,
-    GroupingSignal, MemberMap, PairKey, ResourceMap, WorkloadMember,
-    WorkloadName, folded, member_map,
+    GroupingSignal, MemberMap, PairKey, ResourceMap, WorkloadFolds,
+    WorkloadMember, WorkloadName,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -30,17 +30,19 @@ pub struct Input<'a> {
     /// Manual placement by ARN. Wins over every signal.
     pub overrides: &'a BTreeMap<Arn, PairKey>,
     /// Workload names that are really another workload, applied last.
-    pub aliases: &'a BTreeMap<WorkloadName, WorkloadName>,
+    pub folds: &'a WorkloadFolds,
 }
 
-/// Assign every groupable resource to a workload and environment. Each
-/// resource is placed once; placing one twice is an error rather than a
-/// resource counted in two workloads.
-pub fn group(
-    input: &Input<'_>,
-    cfg: &GroupingConfig,
-) -> Result<MemberMap, DuplicateArn> {
-    member_map(Grouper::new(input, cfg).run())
+impl Input<'_> {
+    /// Assign every groupable resource to a workload and environment.
+    /// Each resource is placed once; placing one twice is an error rather
+    /// than a resource counted in two workloads.
+    pub fn group(
+        &self,
+        cfg: &GroupingConfig,
+    ) -> Result<MemberMap, DuplicateArn> {
+        MemberMap::unique(Grouper::new(self, cfg).run())
+    }
 }
 
 /// The one value every item agrees on; `None` when there are no items or
@@ -515,7 +517,7 @@ impl<'a> Grouper<'a> {
                 .without_layer(&cfg.layer_tokens)
                 .without_kind_prefix(&cfg.kind_prefixes),
         );
-        let workload = folded(self.input.aliases, &workload);
+        let workload = self.input.folds.resolve(&workload);
 
         WorkloadMember {
             arn: p.arn,

@@ -276,8 +276,8 @@ pub(crate) fn draw_schedule(app: &mut App, frame: &mut Frame, area: Rect) {
                 String::new(),
                 String::new(),
                 String::new(),
-                f.workload.clone(),
-                f.environment.clone(),
+                f.pair.workload.to_string(),
+                f.pair.environment.to_string(),
                 "migrated?".to_string(),
                 String::new(),
                 format!(

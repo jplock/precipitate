@@ -5,7 +5,9 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use jiff::civil::Date;
 use precip_engine::schedule::Weekdays;
 use precip_engine::sizing::Assumptions;
-use precip_types::{AccountId, Provider, Region};
+use precip_types::{
+    AccountId, EnvName, PairKey, Profile, Provider, Region, WorkloadName,
+};
 
 use crate::commands::default_workspaces_dir;
 
@@ -296,9 +298,9 @@ pub(crate) enum Command {
     /// Record that one workload name is really another, then regroup.
     Merge {
         /// The name to fold in, for example vouch-us.
-        alias: String,
+        alias: WorkloadName,
         /// The workload it belongs to, for example vouch.
-        into: String,
+        into: WorkloadName,
     },
     /// Set the disposition of a workload and environment pair.
     Disposition {
@@ -376,9 +378,9 @@ pub(crate) enum Command {
         format: Option<String>,
         /// The pair to write Terraform for.
         #[arg(long, requires = "environment")]
-        workload: Option<String>,
+        workload: Option<WorkloadName>,
         #[arg(long, requires = "workload")]
-        environment: Option<String>,
+        environment: Option<EnvName>,
         #[command(flatten)]
         sizing: SizingArgs,
     },
@@ -424,10 +426,10 @@ pub(crate) enum ScheduleCommand {
         end: Option<Date>,
         /// Freeze only this workload; needs --environment.
         #[arg(long, requires = "environment")]
-        workload: Option<String>,
+        workload: Option<WorkloadName>,
         /// Freeze only this environment; needs --workload.
         #[arg(long, requires = "workload")]
-        environment: Option<String>,
+        environment: Option<EnvName>,
         #[arg(long)]
         remove: bool,
     },
@@ -488,8 +490,8 @@ pub(crate) enum ScheduleCommand {
     Depends {
         #[command(flatten)]
         pair: PairArgs,
-        on_workload: String,
-        on_environment: String,
+        on_workload: WorkloadName,
+        on_environment: EnvName,
     },
     /// Confirm a date with the owners. It never moves; confirming
     /// another future date replaces it and counts as a reschedule.
@@ -547,8 +549,14 @@ pub(crate) enum ScheduleCommand {
 /// One workload and environment pair, as two positional arguments.
 #[derive(Args, Clone)]
 pub(crate) struct PairArgs {
-    pub(crate) workload: String,
-    pub(crate) environment: String,
+    pub(crate) workload: WorkloadName,
+    pub(crate) environment: EnvName,
+}
+
+impl From<PairArgs> for PairKey {
+    fn from(args: PairArgs) -> Self {
+        Self { workload: args.workload, environment: args.environment }
+    }
 }
 
 /// How to size: the profile and the assumptions.
@@ -570,12 +578,31 @@ pub(crate) struct SizingArgs {
 }
 
 impl SizingArgs {
-    pub(crate) fn assumptions(&self) -> Assumptions {
-        Assumptions {
+    /// The assumptions, refused when they could not describe a rack that
+    /// can be bought.
+    pub(crate) fn assumptions(
+        &self,
+        profile: &Profile,
+    ) -> anyhow::Result<Assumptions> {
+        anyhow::ensure!(
+            self.growth.is_finite() && self.growth > 0.0,
+            "--growth must be more than 0"
+        );
+        anyhow::ensure!(
+            self.threshold > 0.0 && self.threshold <= 1.0,
+            "--threshold must be more than 0 and at most 1"
+        );
+        anyhow::ensure!(
+            self.headroom < profile.sleds_per_rack,
+            "--headroom must be less than the {} sleds in a {} rack",
+            profile.sleds_per_rack,
+            profile.name
+        );
+        Ok(Assumptions {
             growth_factor: self.growth,
             threshold: self.threshold,
             headroom: self.headroom,
-        }
+        })
     }
 }
 

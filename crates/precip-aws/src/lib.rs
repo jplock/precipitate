@@ -14,7 +14,8 @@ mod tagging;
 mod vpc;
 
 use aws_config::{BehaviorVersion, SdkConfig};
-use precip_types::scan::{Relationship, Resource, ScanTarget, TargetStatus};
+use precip_collect::{Collected, Progress, Scanned, Selection};
+use precip_types::scan::TargetStatus;
 use precip_types::{AccountId, Region};
 use precip_types::{Provider, Scan, ScanEvent};
 
@@ -81,213 +82,190 @@ impl Default for Options {
     }
 }
 
-use precip_collect::ProgressSender;
-use precip_collect::{Collected, emit, scan_regions, selected};
+/// The credentials a scan signs in with.
+#[derive(Debug, Clone)]
+pub struct Credential(SdkConfig);
 
-/// Loads the default AWS credential chain, the same one the AWS CLI uses.
-pub async fn load_config(profile: Option<&str>) -> SdkConfig {
-    // Many regions and accounts are described at once, so throttling is
-    // expected. Adaptive mode rate-limits client side and retries with
-    // backoff; the default standard mode gives up after three attempts.
-    let retry = aws_config::retry::RetryConfig::adaptive().with_max_attempts(8);
-    let mut loader =
-        aws_config::defaults(BehaviorVersion::latest()).retry_config(retry);
-    if let Some(p) = profile {
-        loader = loader.profile_name(p);
-    }
-    loader.load().await
-}
-
-/// Scan the whole estate the credentials can reach. In a management
-/// account this is the management account plus every selected active
-/// member, each through the member role. Otherwise it is the one account.
-pub async fn scan_estate(
-    config: &SdkConfig,
-    opts: &Options,
-    progress: Option<ProgressSender>,
-) -> Result<Scan, ScanError> {
-    if config.region().is_none() {
-        return Err(ScanError::NoRegion);
-    }
-    let identity = accounts::caller_identity(config).await?;
-    let mut scan = Scan {
-        id: uuid::Uuid::now_v7().to_string(),
-        provider: Provider::Aws,
-        started: jiff::Timestamp::now(),
-        finished: None,
-        caller: identity.arn.to_string(),
-        targets: Vec::new(),
-        resources: Vec::new(),
-        relationships: Vec::new(),
-    };
-
-    let in_org = !opts.single_account
-        && accounts::is_management_account(config, &identity.account_id).await;
-
-    let members = if in_org {
-        let all = accounts::list_accounts(config).await?;
-        for a in &all {
-            scan.resources.push(a.to_resource(&identity.partition));
+impl Credential {
+    /// Loads the default AWS credential chain, the same one the AWS CLI uses.
+    pub async fn load(profile: Option<&str>) -> Self {
+        // Many regions and accounts are described at once, so throttling is
+        // expected. Adaptive mode rate-limits client side and retries with
+        // backoff; the default standard mode gives up after three attempts.
+        let retry =
+            aws_config::retry::RetryConfig::adaptive().with_max_attempts(8);
+        let mut loader =
+            aws_config::defaults(BehaviorVersion::latest()).retry_config(retry);
+        if let Some(p) = profile {
+            loader = loader.profile_name(p);
         }
-        all
-    } else {
-        Vec::new()
-    };
-
-    let selected: Vec<accounts::MemberAccount> = members
-        .into_iter()
-        .filter(|a| a.id != identity.account_id)
-        .filter(|a| {
-            selected(
-                &[a.id.as_str(), a.name.as_str()],
-                &opts.accounts,
-                &opts.exclude_accounts,
-            )
-        })
-        .collect();
-
-    tracing::info!(
-        account = %identity.account_id,
-        organization = in_org,
-        members = selected.len(),
-        "starting scan"
-    );
-    emit(
-        &progress,
-        ScanEvent::AccountsDiscovered { total: selected.len() + 1 },
-    );
-
-    // One aggregator for the whole organization, if the management
-    // account's Resource Explorer can see member accounts.
-    let org_explorer = match explorer::Explorer::discover(config).await {
-        Some(e)
-            if in_org && e.sees_other_accounts(&identity.account_id).await =>
-        {
-            Some(e)
-        }
-        _ => None,
-    };
-
-    let limit =
-        std::sync::Arc::new(tokio::sync::Semaphore::new(ACCOUNT_CONCURRENCY));
-    let mut tasks = tokio::task::JoinSet::new();
-
-    // The caller's own account, with the caller's own credentials.
-    {
-        let config = config.clone();
-        let identity = identity.clone();
-        let own_name = scan
-            .resources
-            .iter()
-            .find(|r| r.account_id == identity.account_id)
-            .and_then(|r| r.name().map(str::to_string));
-        let limit = limit.clone();
-        let progress = progress.clone();
-        tasks.spawn(async move {
-            let _permit = limit.acquire_owned().await;
-            scan_account(&config, identity, own_name, None, progress).await
-        });
+        Self(loader.load().await)
     }
 
-    for member in selected {
-        let base = config.clone();
-        let partition = identity.partition.clone();
-        let roles = opts.member_roles.clone();
-        let limit = limit.clone();
-        let progress = progress.clone();
-        let org_explorer = org_explorer.clone();
-        tasks.spawn(async move {
-            let _permit = limit.acquire_owned().await;
-            if member.status != "ACTIVE" {
-                let reason = format!("account status {}", member.status);
-                emit(
-                    &progress,
-                    ScanEvent::AccountSkipped {
-                        account_id: member.id.clone(),
-                        reason: reason.clone(),
-                    },
-                );
-                return AccountOutcome::skipped(&member.id, reason);
+    /// Scan the whole estate the credentials can reach. In a management
+    /// account this is the management account plus every selected active
+    /// member, each through the member role. Otherwise it is the one account.
+    pub async fn scan(
+        &self,
+        opts: &Options,
+        progress: &Progress,
+    ) -> Result<Scan, ScanError> {
+        let config = &self.0;
+        if config.region().is_none() {
+            return Err(ScanError::NoRegion);
+        }
+        let identity = accounts::caller_identity(config).await?;
+        let mut scan = Scan::start(Provider::Aws, identity.arn.to_string());
+
+        let in_org = !opts.single_account
+            && accounts::is_management_account(config, &identity.account_id)
+                .await;
+
+        let members = if in_org {
+            let all = accounts::list_accounts(config).await?;
+            for a in &all {
+                scan.resources.push(a.to_resource(&identity.partition));
             }
-            // The first call with an assumed role is the one that fails if
-            // the role is missing or untrusted, so try each candidate until
-            // GetCallerIdentity succeeds.
-            let mut errors = Vec::new();
-            for role in &roles {
-                let config = accounts::assume_member_role(
-                    &base, &partition, &member.id, role,
+            all
+        } else {
+            Vec::new()
+        };
+
+        let accounts =
+            Selection { only: &opts.accounts, except: &opts.exclude_accounts };
+        let selected: Vec<accounts::MemberAccount> = members
+            .into_iter()
+            .filter(|a| a.id != identity.account_id)
+            .filter(|a| accounts.includes(&[a.id.as_str(), a.name.as_str()]))
+            .collect();
+
+        tracing::info!(
+            account = %identity.account_id,
+            organization = in_org,
+            members = selected.len(),
+            "starting scan"
+        );
+        progress
+            .send(ScanEvent::AccountsDiscovered { total: selected.len() + 1 });
+
+        // One aggregator for the whole organization, if the management
+        // account's Resource Explorer can see member accounts.
+        let org_explorer = match explorer::Explorer::discover(config).await {
+            Some(e)
+                if in_org
+                    && e.sees_other_accounts(&identity.account_id).await =>
+            {
+                Some(e)
+            }
+            _ => None,
+        };
+
+        let limit = std::sync::Arc::new(tokio::sync::Semaphore::new(
+            ACCOUNT_CONCURRENCY,
+        ));
+        let mut tasks = tokio::task::JoinSet::new();
+
+        // The caller's own account, with the caller's own credentials.
+        {
+            let config = config.clone();
+            let identity = identity.clone();
+            let own_name = scan
+                .resources
+                .iter()
+                .find(|r| r.account_id == identity.account_id)
+                .and_then(|r| r.name().map(str::to_string));
+            let limit = limit.clone();
+            let progress = progress.clone();
+            tasks.spawn(async move {
+                let _permit = limit.acquire_owned().await;
+                let id = identity.account_id.clone();
+                let scanned =
+                    scan_account(&config, identity, own_name, None, &progress)
+                        .await;
+                (id, scanned)
+            });
+        }
+
+        for member in selected {
+            let base = config.clone();
+            let partition = identity.partition.clone();
+            let roles = opts.member_roles.clone();
+            let limit = limit.clone();
+            let progress = progress.clone();
+            let org_explorer = org_explorer.clone();
+            tasks.spawn(async move {
+                let _permit = limit.acquire_owned().await;
+                let id = member.id.clone();
+                let scanned = scan_member(
+                    &base,
+                    &partition,
+                    member,
+                    &roles,
+                    org_explorer.as_ref(),
+                    &progress,
                 )
                 .await;
-                match accounts::caller_identity(&config).await {
-                    Ok(identity) => {
-                        tracing::info!(account = %member.id, role,
-                            "assumed member role");
-                        return scan_account(
-                            &config,
-                            identity,
-                            Some(member.name.clone()),
-                            org_explorer.as_ref(),
-                            progress,
-                        )
-                        .await;
-                    }
-                    Err(e) => errors.push(format!("{role}: {e}")),
-                }
+                (id, scanned)
+            });
+        }
+
+        let mut outcomes = Vec::new();
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(e) => return Err(ScanError::Join(e.to_string())),
             }
-            tracing::warn!(account = %member.id,
+        }
+        outcomes.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (_, scanned) in outcomes {
+            scanned.add_to(&mut scan);
+        }
+
+        Ok(scan.finish())
+    }
+}
+
+/// One member account, through the first of `roles` that can be assumed.
+async fn scan_member(
+    base: &SdkConfig,
+    partition: &str,
+    member: accounts::MemberAccount,
+    roles: &[String],
+    org_explorer: Option<&explorer::Explorer>,
+    progress: &Progress,
+) -> Scanned {
+    if member.status != "ACTIVE" {
+        let reason = format!("account status {}", member.status);
+        return progress.skip_account(member.id, reason);
+    }
+    // The first call with an assumed role is the one that fails if
+    // the role is missing or untrusted, so try each candidate until
+    // GetCallerIdentity succeeds.
+    let mut errors = Vec::new();
+    for role in roles {
+        let config =
+            accounts::assume_member_role(base, partition, &member.id, role)
+                .await;
+        match accounts::caller_identity(&config).await {
+            Ok(identity) => {
+                tracing::info!(account = %member.id, role,
+                            "assumed member role");
+                return scan_account(
+                    &config,
+                    identity,
+                    Some(member.name.clone()),
+                    org_explorer,
+                    progress,
+                )
+                .await;
+            }
+            Err(e) => errors.push(format!("{role}: {e}")),
+        }
+    }
+    tracing::warn!(account = %member.id,
                 errors = errors.join("; "), "could not assume any member role");
-            let reason = format!("assume role: {}", errors.join("; "));
-            emit(
-                &progress,
-                ScanEvent::AccountSkipped {
-                    account_id: member.id.clone(),
-                    reason: reason.clone(),
-                },
-            );
-            AccountOutcome::skipped(&member.id, reason)
-        });
-    }
-
-    let mut outcomes = Vec::new();
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok(outcome) => outcomes.push(outcome),
-            Err(e) => return Err(ScanError::Join(e.to_string())),
-        }
-    }
-    outcomes.sort_by(|a, b| a.account_id.cmp(&b.account_id));
-    for o in outcomes {
-        scan.targets.extend(o.targets);
-        scan.resources.extend(o.resources);
-        scan.relationships.extend(o.relationships);
-    }
-
-    scan.finished = Some(jiff::Timestamp::now());
-    Ok(scan)
-}
-
-struct AccountOutcome {
-    account_id: AccountId,
-    targets: Vec<ScanTarget>,
-    resources: Vec<Resource>,
-    relationships: Vec<Relationship>,
-}
-
-impl AccountOutcome {
-    /// An account that could not be scanned at all. Recorded as one failed
-    /// target with region `*` so the report counts it.
-    fn skipped(account_id: &AccountId, reason: String) -> Self {
-        Self {
-            account_id: account_id.clone(),
-            targets: vec![ScanTarget {
-                account_id: account_id.clone(),
-                region: Region::every(),
-                status: TargetStatus::Failed(reason),
-            }],
-            resources: Vec::new(),
-            relationships: Vec::new(),
-        }
-    }
+    let reason = format!("assume role: {}", errors.join("; "));
+    progress.skip_account(member.id, reason)
 }
 
 /// Every enabled region of one account, scanned concurrently.
@@ -297,28 +275,18 @@ async fn scan_account(
     identity: accounts::CallerIdentity,
     name: Option<String>,
     org_explorer: Option<&explorer::Explorer>,
-    progress: Option<ProgressSender>,
-) -> AccountOutcome {
-    emit(
-        &progress,
-        ScanEvent::AccountStarted {
-            account_id: identity.account_id.clone(),
-            name,
-        },
-    );
+    progress: &Progress,
+) -> Scanned {
+    progress.send(ScanEvent::AccountStarted {
+        account_id: identity.account_id.clone(),
+        name,
+    });
     let regions = match ec2::enabled_regions(config).await {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!(error = %e, "could not list regions");
             let reason = format!("list regions: {e}");
-            emit(
-                &progress,
-                ScanEvent::AccountSkipped {
-                    account_id: identity.account_id.clone(),
-                    reason: reason.clone(),
-                },
-            );
-            return AccountOutcome::skipped(&identity.account_id, reason);
+            return progress.skip_account(identity.account_id, reason);
         }
     };
 
@@ -347,25 +315,19 @@ async fn scan_account(
         None => regions,
     };
     let account = identity.account_id.clone();
-    let (targets, got) = scan_regions(
-        &progress,
-        &account,
-        regions,
-        skipped,
-        REGION_CONCURRENCY,
-        |region| {
-            let config = config.clone();
-            let identity = identity.clone();
-            async move { scan_region(&config, identity, region).await }
-        },
-    )
-    .await;
-    AccountOutcome {
-        account_id: account,
-        targets,
-        resources: got.resources,
-        relationships: got.relationships,
-    }
+    progress
+        .scan_regions(
+            &account,
+            regions,
+            skipped,
+            REGION_CONCURRENCY,
+            |region| {
+                let config = config.clone();
+                let identity = identity.clone();
+                async move { scan_region(&config, identity, region).await }
+            },
+        )
+        .await
 }
 
 /// Run every collector for one region. Collectors that do not depend on
@@ -378,15 +340,15 @@ async fn scan_region(
     identity: accounts::CallerIdentity,
     region: Region,
 ) -> (Collected, TargetStatus) {
-    let ctx = std::sync::Arc::new(collect::RegionContext {
+    let ctx = collect::RegionContext {
         config: config
             .to_builder()
             .region(aws_config::Region::new(region.to_string()))
             .build(),
         identity,
         region,
-    });
-    precip_collect::run(collect::all(), ctx).await
+    };
+    collect::all().run(ctx).await
 }
 
 #[cfg(test)]
@@ -397,11 +359,10 @@ mod tests {
     fn a_config_without_a_region_is_refused_before_any_call() {
         let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
         let err = rt
-            .block_on(scan_estate(
-                &SdkConfig::builder().build(),
-                &Options::default(),
-                None,
-            ))
+            .block_on(
+                Credential(SdkConfig::builder().build())
+                    .scan(&Options::default(), &Progress::default()),
+            )
             .unwrap_err();
         assert!(matches!(err, ScanError::NoRegion));
         assert!(err.to_string().contains("us-gov-west-1"));

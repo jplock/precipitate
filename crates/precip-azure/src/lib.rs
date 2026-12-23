@@ -25,8 +25,7 @@ use azure_identity::{
     ClientSecretCredentialOptions, DeveloperToolsCredential,
     WorkloadIdentityCredential, WorkloadIdentityCredentialOptions,
 };
-use precip_collect::{ProgressSender, emit, finish_batch, selected};
-use precip_types::scan::TargetStatus;
+use precip_collect::{Progress, Selection};
 use precip_types::{AccountId, Provider, Scan, ScanEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -105,6 +104,42 @@ pub struct Options {
     pub management_group: Option<String>,
 }
 
+impl Options {
+    /// The subscriptions these options select, readable ones only, each with its
+    /// management group.
+    fn select(
+        &self,
+        all: Vec<Subscription>,
+        parents: &HashMap<String, Parent>,
+    ) -> Vec<Subscription> {
+        let accounts = Selection {
+            only: &self.subscriptions,
+            except: &self.exclude_subscriptions,
+        };
+        let mut out = Vec::new();
+        for mut s in all {
+            let id = s.id().to_string();
+            s.parent = parents.get(&id).cloned();
+            let keep = s.is_readable()
+                && accounts.includes(&[id.as_str(), s.display_name.as_str()])
+                && self
+                    .tenant
+                    .as_deref()
+                    .is_none_or(|t| s.tenant_id.eq_ignore_ascii_case(t))
+                && self.management_group.as_deref().is_none_or(|mg| {
+                    s.parent.as_ref().is_some_and(|p| {
+                        p.ancestors.iter().any(|a| a.eq_ignore_ascii_case(mg))
+                    })
+                });
+            if keep {
+                out.push(s);
+            }
+        }
+        out.sort_by_key(Subscription::id);
+        out
+    }
+}
+
 /// The credential a scan signs in with.
 #[derive(Debug, Clone)]
 pub struct Credential(Arc<dyn TokenCredential>);
@@ -114,18 +149,23 @@ const AZURE_CLIENT_SECRET: &str = "AZURE_CLIENT_SECRET";
 const AZURE_TENANT_ID: &str = "AZURE_TENANT_ID";
 const AZURE_FEDERATED_TOKEN_FILE: &str = "AZURE_FEDERATED_TOKEN_FILE";
 
-/// The credential the environment provides, in this order: a service
-/// principal secret (`AZURE_CLIENT_SECRET` with `AZURE_CLIENT_ID` and a
-/// tenant), workload identity (`AZURE_FEDERATED_TOKEN_FILE`), else the
-/// Azure CLI or Azure Developer CLI sign-in.
-pub fn load_credential(
-    tenant: Option<&str>,
-    cloud: AzureCloud,
-) -> Result<Credential, ScanError> {
-    let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
-    let tenant_id = tenant.map(str::to_string).or_else(|| var(AZURE_TENANT_ID));
-    let credential: Arc<dyn TokenCredential> =
-        match (var(AZURE_CLIENT_SECRET), var(AZURE_CLIENT_ID), &tenant_id) {
+impl Credential {
+    /// The credential the environment provides, in this order: a service
+    /// principal secret (`AZURE_CLIENT_SECRET` with `AZURE_CLIENT_ID` and a
+    /// tenant), workload identity (`AZURE_FEDERATED_TOKEN_FILE`), else the
+    /// Azure CLI or Azure Developer CLI sign-in.
+    pub fn load(
+        tenant: Option<&str>,
+        cloud: AzureCloud,
+    ) -> Result<Self, ScanError> {
+        let var = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+        let tenant_id =
+            tenant.map(str::to_string).or_else(|| var(AZURE_TENANT_ID));
+        let credential: Arc<dyn TokenCredential> = match (
+            var(AZURE_CLIENT_SECRET),
+            var(AZURE_CLIENT_ID),
+            &tenant_id,
+        ) {
             (Some(secret), Some(client), Some(tenant)) => {
                 ClientSecretCredential::new(
                     tenant,
@@ -161,40 +201,32 @@ pub fn load_credential(
                     .map_err(ScanError::Credential)?,
             },
         };
-    Ok(Credential(credential))
-}
+        Ok(Self(credential))
+    }
 
-/// Scan every selected subscription.
-pub async fn scan_estate(
-    credential: &Credential,
-    opts: &Options,
-    progress: Option<ProgressSender>,
-) -> Result<Scan, ScanError> {
-    let arm = Arm::new(credential.0.clone(), opts.cloud);
-    scan_with(&arm, credential, opts, progress).await
+    /// Scan every selected subscription.
+    pub async fn scan(
+        &self,
+        opts: &Options,
+        progress: &Progress,
+    ) -> Result<Scan, ScanError> {
+        let arm = Arm::new(self.0.clone(), opts.cloud);
+        scan_with(&arm, self, opts, progress).await
+    }
 }
 
 async fn scan_with(
     arm: &Arm,
     credential: &Credential,
     opts: &Options,
-    progress: Option<ProgressSender>,
+    progress: &Progress,
 ) -> Result<Scan, ScanError> {
     let token = credential
         .0
         .get_token(&[arm.scope()], None)
         .await
         .map_err(ScanError::Token)?;
-    let mut scan = Scan {
-        id: uuid::Uuid::now_v7().to_string(),
-        provider: Provider::Azure,
-        started: jiff::Timestamp::now(),
-        finished: None,
-        caller: caller(token.token.secret()),
-        targets: Vec::new(),
-        resources: Vec::new(),
-        relationships: Vec::new(),
-    };
+    let mut scan = Scan::start(Provider::Azure, caller(token.token.secret()));
 
     let all =
         subscriptions::list(arm).await.map_err(ScanError::Subscriptions)?;
@@ -208,81 +240,37 @@ async fn scan_with(
             HashMap::new()
         }
     };
-    let selected = select(all, &parents, opts);
+    let selected = opts.select(all, &parents);
     if selected.is_empty() {
         return Err(ScanError::NoSubscriptions);
     }
-    emit(&progress, ScanEvent::AccountsDiscovered { total: selected.len() });
+    progress.send(ScanEvent::AccountsDiscovered { total: selected.len() });
     scan.resources.extend(selected.iter().map(|s| s.to_resource(opts.cloud)));
 
     for batch in selected.chunks(arm::GRAPH_MAX_SUBSCRIPTIONS) {
         for s in batch {
-            emit(
-                &progress,
-                ScanEvent::AccountStarted {
-                    account_id: s.id(),
-                    name: Some(s.display_name.clone()),
-                },
-            );
+            progress.send(ScanEvent::AccountStarted {
+                account_id: s.id(),
+                name: Some(s.display_name.clone()),
+            });
         }
-        let ctx = Arc::new(collect::Batch {
+        let ctx = collect::Batch {
             arm: arm.clone(),
             subscriptions: batch.iter().map(|s| s.id().to_string()).collect(),
-        });
-        let (got, status) = precip_collect::run(collect::all(), ctx).await;
+        };
+        let (got, status) = collect::all().run(ctx).await;
         let accounts: Vec<AccountId> =
             batch.iter().map(Subscription::id).collect();
-        scan.targets.extend(finish_batch(&progress, &accounts, &got, &status));
-        scan.resources.extend(got.resources);
-        scan.relationships.extend(got.relationships);
+        progress.finish_batch(&accounts, got, &status).add_to(&mut scan);
     }
-    scan.finished = Some(jiff::Timestamp::now());
-    let failed = scan
-        .targets
-        .iter()
-        .filter(|t| matches!(t.status, TargetStatus::Failed(_)))
-        .count();
+    let scan = scan.finish();
     tracing::info!(
         subscriptions = scan.targets.len(),
-        failed,
+        failed = scan.failed_targets(),
         resources = scan.resources.len(),
         "Azure scan finished"
     );
     Ok(scan)
-}
-
-/// The subscriptions `opts` selects, readable ones only, each with its
-/// management group.
-fn select(
-    all: Vec<Subscription>,
-    parents: &HashMap<String, Parent>,
-    opts: &Options,
-) -> Vec<Subscription> {
-    let mut out = Vec::new();
-    for mut s in all {
-        let id = s.id().to_string();
-        s.parent = parents.get(&id).cloned();
-        let keep = s.is_readable()
-            && selected(
-                &[id.as_str(), s.display_name.as_str()],
-                &opts.subscriptions,
-                &opts.exclude_subscriptions,
-            )
-            && opts
-                .tenant
-                .as_deref()
-                .is_none_or(|t| s.tenant_id.eq_ignore_ascii_case(t))
-            && opts.management_group.as_deref().is_none_or(|mg| {
-                s.parent.as_ref().is_some_and(|p| {
-                    p.ancestors.iter().any(|a| a.eq_ignore_ascii_case(mg))
-                })
-            });
-        if keep {
-            out.push(s);
-        }
-    }
-    out.sort_by_key(Subscription::id);
-    out
 }
 
 /// Who the token was issued to: the user's sign-in name, else the
@@ -315,6 +303,7 @@ fn caller(token: &str) -> String {
 mod tests {
     use super::*;
     use arm::fake::{Reply, Script, Token};
+    use precip_types::scan::TargetStatus;
 
     fn sub(id: &str, tenant: &str, state: &str) -> Subscription {
         Subscription {
@@ -348,18 +337,18 @@ mod tests {
             v.iter().map(|s| s.id().to_string()).collect()
         };
         assert_eq!(
-            ids(select(all(), &parents, &Options::default())),
+            ids(Options::default().select(all(), &parents)),
             ["a", "b", "c"]
         );
         let tenant =
             Options { tenant: Some("T1".into()), ..Default::default() };
-        assert_eq!(ids(select(all(), &parents, &tenant)), ["a", "b"]);
+        assert_eq!(ids(tenant.select(all(), &parents)), ["a", "b"]);
         let only = Options {
             subscriptions: vec!["b".into(), "d".into()],
             ..Default::default()
         };
         assert_eq!(
-            ids(select(all(), &parents, &only)),
+            ids(only.select(all(), &parents)),
             ["b"],
             "disabled stays out"
         );
@@ -367,17 +356,17 @@ mod tests {
             subscriptions: vec!["c-NAME".into()],
             ..Default::default()
         };
-        assert_eq!(ids(select(all(), &parents, &by_name)), ["c"]);
+        assert_eq!(ids(by_name.select(all(), &parents)), ["c"]);
         let except = Options {
             exclude_subscriptions: vec!["A".into()],
             ..Default::default()
         };
-        assert_eq!(ids(select(all(), &parents, &except)), ["b", "c"]);
+        assert_eq!(ids(except.select(all(), &parents)), ["b", "c"]);
         let mg = Options {
             management_group: Some("ROOT".into()),
             ..Default::default()
         };
-        let picked = select(all(), &parents, &mg);
+        let picked = mg.select(all(), &parents);
         assert_eq!(ids(picked.clone()), ["a"]);
         assert_eq!(
             picked[0].parent.as_ref().map(|p| p.name.as_str()),
@@ -504,7 +493,7 @@ mod tests {
             &arm,
             &credential,
             &Options::default(),
-            Some(tx),
+            &Progress::to(tx),
         ))
         .unwrap();
 
@@ -584,7 +573,7 @@ mod tests {
             &arm,
             &Credential(Arc::new(Token)),
             &Options::default(),
-            None,
+            &Progress::default(),
         ))
         .unwrap();
         let TargetStatus::Partial(why) = &scan.targets[0].status else {
@@ -614,7 +603,7 @@ mod tests {
             &arm,
             &Credential(Arc::new(Token)),
             &Options::default(),
-            None,
+            &Progress::default(),
         ))
         .unwrap_err();
         assert!(matches!(err, ScanError::NoSubscriptions));

@@ -9,7 +9,7 @@ use crate::schema::{
 use crate::{DbError, Store};
 use jiff::civil::Date;
 use precip_engine::schedule::{PairState, Status};
-use precip_types::ResourceKind;
+use precip_types::{PairKey, ResourceKind, ScanId};
 use sea_query::{Alias, Expr, ExprTrait, Func, Order, Query};
 use sqlx::Row;
 
@@ -89,8 +89,7 @@ pub struct WaveMetrics {
 /// A migrated pair whose compute is still present in the latest scan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Verification {
-    pub workload: String,
-    pub environment: String,
+    pub pair: PairKey,
     /// Resources still placed in the pair, except terminated instances.
     pub remaining: usize,
 }
@@ -101,7 +100,7 @@ impl Store {
     /// never done.
     pub async fn verify_migrated(
         &self,
-        scan_id: &str,
+        scan_id: &ScanId,
     ) -> Result<Vec<Verification>, DbError> {
         let seq = self.seq_of(scan_id).await?;
         let state = Func::cust(Alias::new("json_extract"))
@@ -152,7 +151,7 @@ impl Store {
             )
             .and_where(
                 Expr::col((WorkloadMembers::Table, WorkloadMembers::ScanId))
-                    .eq(scan_id),
+                    .eq(scan_id.as_str()),
             )
             .and_where(
                 Expr::col((MigrationStatus::Table, MigrationStatus::Status))
@@ -181,14 +180,17 @@ impl Store {
         .bound()
         .fetch_all(&self.pool)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|r| Verification {
-                workload: r.get("workload"),
-                environment: r.get("environment"),
-                remaining: r.get::<i64, _>("remaining").try_into().unwrap_or(0),
+        rows.into_iter()
+            .map(|r| {
+                Ok(Verification {
+                    pair: r.pair()?,
+                    remaining: r
+                        .try_get::<i64, _>("remaining")?
+                        .try_into()
+                        .unwrap_or(0),
+                })
             })
-            .collect())
+            .collect()
     }
 
     pub async fn metrics(&self, today: Date) -> Result<Metrics, DbError> {
@@ -337,10 +339,8 @@ impl Store {
             .fetch_all(&self.pool)
             .await?;
             for r in rows {
-                let (w, e): (String, String) =
-                    (r.get("workload"), r.get("environment"));
                 let planned = r.parsed::<Date>("date")?;
-                let done = self.pair_status(&w, &e).await?;
+                let done = self.pair_status(&r.pair()?).await?;
                 if let (Status::Migrated, Some(actual)) =
                     (done.status, done.migrated_date)
                 {

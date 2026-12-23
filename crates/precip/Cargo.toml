@@ -12,7 +12,6 @@ name = "precip"
 path = "src/main.rs"
 
 [dependencies]
-aws-config = { workspace = true, features = ["rt-tokio", "default-https-client"] }
 anyhow = { workspace = true, features = ["std"] }
 camino = { workspace = true }
 clap = { workspace = true, features = ["std", "derive", "help", "usage", "error-context", "suggestions", "color"] }

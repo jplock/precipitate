@@ -2,6 +2,7 @@ use clap::Parser;
 
 use cli::{Cli, Command};
 use commands::Env;
+use precip_types::PairKey;
 
 /// `println!` that stops quietly when the reader has gone away, so
 /// `precip ... | head` ends like any other command instead of panicking.
@@ -57,8 +58,13 @@ async fn main() -> anyhow::Result<()> {
             commands::merge(&env, &alias, &into).await
         }
         Some(Command::Disposition { pair, disposition, note }) => {
-            commands::disposition(&env, &pair, disposition, note.as_deref())
-                .await
+            commands::disposition(
+                &env,
+                &pair.into(),
+                disposition,
+                note.as_deref(),
+            )
+            .await
         }
         Some(Command::DefaultDisposition { disposition, apply }) => {
             commands::default_disposition(&env, disposition, apply).await
@@ -68,8 +74,12 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Scans) => commands::scans(&env).await,
         Some(Command::Accounts) => commands::accounts(&env).await,
         Some(Command::Workloads) => commands::workloads(&env).await,
-        Some(Command::Members { pair }) => commands::members(&env, &pair).await,
-        Some(Command::History { pair }) => commands::history(&env, &pair).await,
+        Some(Command::Members { pair }) => {
+            commands::members(&env, &pair.into()).await
+        }
+        Some(Command::History { pair }) => {
+            commands::history(&env, &pair.into()).await
+        }
         Some(Command::Size { sizing }) => commands::size(&env, &sizing).await,
         Some(Command::Prune { all }) => commands::prune(&env, all).await,
         Some(Command::Schedule { command }) => {
@@ -84,7 +94,10 @@ async fn main() -> anyhow::Result<()> {
             environment,
             sizing,
         }) => {
-            let pair = workload.zip(environment);
+            let pair =
+                workload.zip(environment).map(|(workload, environment)| {
+                    PairKey { workload, environment }
+                });
             commands::export(&env, what, out, format, pair, &sizing).await
         }
         Some(Command::Profiles { use_profile }) => {

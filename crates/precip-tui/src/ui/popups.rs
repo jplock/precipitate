@@ -9,7 +9,7 @@ use crate::{
     WEEKDAY_ROWS, WeekdayPicker, disposition_help,
 };
 use precip_engine::schedule::{WeekdayPreset, Weekdays, day_name};
-use precip_types::{WorkloadName, fold_chain};
+use precip_types::WorkloadName;
 use ratatui::prelude::*;
 use ratatui::widgets::{
     Block, Borders, Clear, List, ListItem, Padding, Paragraph,
@@ -516,11 +516,9 @@ pub(crate) fn draw_reason_picker(app: &mut App, frame: &mut Frame) {
     });
     items.push(ListItem::new(Line::from(other)));
     let (what, title) = match &p.pending {
-        crate::Pending::Missed { workload, environment } => {
-            ("didn't happen", format!("{workload} / {environment}"))
-        }
-        crate::Pending::Reconfirm { workload, environment, date } => {
-            ("moves", format!("{workload} / {environment} to {date}"))
+        crate::Pending::Missed { pair } => ("didn't happen", pair.to_string()),
+        crate::Pending::Reconfirm { pair, date } => {
+            ("moves", format!("{pair} to {date}"))
         }
     };
     let hint = if p.custom.is_some() {
@@ -575,11 +573,11 @@ pub(crate) fn draw_depends_picker(app: &mut App, frame: &mut Frame) {
 
 pub(crate) fn draw_merge_prompt(app: &mut App, frame: &mut Frame) {
     let Some(p) = app.popups.get::<MergePrompt>() else { return };
-    let typed = p.text.trim();
+    let typed = &WorkloadName::from(p.text.trim());
     // Resources end in the last workload of any folds after the typed one.
-    let chain = fold_chain(&app.folds, &WorkloadName::from(typed));
-    let loops = chain.iter().any(|w| w.as_str() == p.alias);
-    let last = chain.last().map_or(typed, WorkloadName::as_str);
+    let chain = app.folds.chain(typed);
+    let loops = chain.contains(&p.alias);
+    let last = chain.last().unwrap_or(typed);
     let into = if loops { typed } else { last };
     let landing = merge_preview(&app.workloads, &p.alias, into);
     let mut lines = vec![
@@ -589,19 +587,18 @@ pub(crate) fn draw_merge_prompt(app: &mut App, frame: &mut Frame) {
         ]),
         Line::from(""),
     ];
-    let same = typed == p.alias;
+    let same = *typed == p.alias;
     if same {
         lines.push(Line::from(Span::styled(
             "  That is this workload; saving changes nothing.",
             dim(),
         )));
     } else if loops {
-        let path: Vec<&str> = chain.iter().map(WorkloadName::as_str).collect();
         lines.push(Line::from(Span::styled(
             format!(
                 "  {typed} is already folded into {}: {}. That would loop.",
                 p.alias,
-                path.join(" → ")
+                chain.join(" → ")
             ),
             warn(),
         )));
@@ -613,13 +610,13 @@ pub(crate) fn draw_merge_prompt(app: &mut App, frame: &mut Frame) {
     }
     // Each environment keeps its name; only the workload changes.
     for (env, exists) in landing.iter().filter(|_| !same && !loops) {
-        let target = if into.is_empty() { "?" } else { into };
+        let target = if into.as_str().is_empty() { "?" } else { into.as_str() };
         let mut spans = vec![
             Span::raw(format!("  {env:<12}")),
             Span::styled("→ ", dim()),
             Span::raw(format!("{target} / {env}")),
         ];
-        if !into.is_empty() {
+        if !into.as_str().is_empty() {
             spans.push(Span::styled(
                 if *exists {
                     "   joins the existing pair"
@@ -708,7 +705,7 @@ pub(crate) fn draw_history(app: &mut App, frame: &mut Frame) {
                     format!("{}  ", e.at.strftime("%Y-%m-%d %H:%M")),
                     dim(),
                 ),
-                Span::raw(e.event.describe()),
+                Span::raw(e.describe()),
                 Span::styled(
                     e.ends
                         .map(|d| format!("   → ends {d}"))
@@ -794,9 +791,9 @@ pub(crate) fn draw_picker_popup(app: &mut App, frame: &mut Frame) {
     let area = frame.area();
     // Wide enough for the longest help line plus the name column, or the
     // title, whichever is longer, within the terminal.
-    let title = match p.mode {
-        crate::PickerMode::Pair => {
-            format!(" Disposition for {} / {} ", p.workload, p.environment)
+    let title = match &p.mode {
+        crate::PickerMode::Pair(pair) => {
+            format!(" Disposition for {pair} ")
         }
         crate::PickerMode::Default { apply: false } => {
             " Default disposition for new pairs ".to_string()

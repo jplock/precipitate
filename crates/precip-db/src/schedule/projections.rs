@@ -1,7 +1,7 @@
 //! Applying plan events to the tables built from them.
 
 use super::{PlanEvent, pair_weekdays};
-use crate::kinds::{DispositionSource, Setting};
+use crate::kinds::{DispositionSource, MigrationEventKind, Setting};
 use crate::query::Bound;
 use crate::schema::{
     DispositionHistory, MigrationEvents, MigrationStatus, ScheduleBlackouts,
@@ -108,8 +108,7 @@ impl Store {
 
     pub(crate) async fn project_pair_rule(
         conn: &mut SqliteConnection,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         weekdays: Option<&Weekdays>,
         earliest: Option<Date>,
         priority: i32,
@@ -126,8 +125,8 @@ impl Store {
                 ScheduleRules::Priority,
             ])
             .values_panic([
-                workload.into(),
-                environment.into(),
+                pair.workload.as_str().into(),
+                pair.environment.as_str().into(),
                 days.into(),
                 earliest.map(|d| d.to_string()).into(),
                 priority.into(),
@@ -154,8 +153,7 @@ impl Store {
     /// takes, and how many capacity units it uses on each of them.
     pub(crate) async fn project_pair_plan(
         conn: &mut SqliteConnection,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         wave: u32,
         duration_days: u32,
         weight: u32,
@@ -175,8 +173,8 @@ impl Store {
                 ScheduleRules::Weight,
             ])
             .values_panic([
-                workload.into(),
-                environment.into(),
+                pair.workload.as_str().into(),
+                pair.environment.as_str().into(),
                 wave.into(),
                 duration_days.into(),
                 weight.into(),
@@ -256,10 +254,8 @@ impl Store {
 
     pub(crate) async fn project_dependency_added(
         conn: &mut SqliteConnection,
-        workload: &str,
-        environment: &str,
-        on_workload: &str,
-        on_environment: &str,
+        pair: &PairKey,
+        on: &PairKey,
     ) -> Result<(), DbError> {
         (Query::insert()
             .into_table(ScheduleDependencies::Table)
@@ -270,10 +266,10 @@ impl Store {
                 ScheduleDependencies::OnEnvironment,
             ])
             .values_panic([
-                workload.into(),
-                environment.into(),
-                on_workload.into(),
-                on_environment.into(),
+                pair.workload.as_str().into(),
+                pair.environment.as_str().into(),
+                on.workload.as_str().into(),
+                on.environment.as_str().into(),
             ])
             .on_conflict(
                 OnConflict::columns([
@@ -293,23 +289,26 @@ impl Store {
 
     pub(crate) async fn project_dependency_removed(
         conn: &mut SqliteConnection,
-        workload: &str,
-        environment: &str,
-        on_workload: &str,
-        on_environment: &str,
+        pair: &PairKey,
+        on: &PairKey,
     ) -> Result<(), DbError> {
         (Query::delete()
             .from_table(ScheduleDependencies::Table)
-            .and_where(Expr::col(ScheduleDependencies::Workload).eq(workload))
             .and_where(
-                Expr::col(ScheduleDependencies::Environment).eq(environment),
+                Expr::col(ScheduleDependencies::Workload)
+                    .eq(pair.workload.as_str()),
             )
             .and_where(
-                Expr::col(ScheduleDependencies::OnWorkload).eq(on_workload),
+                Expr::col(ScheduleDependencies::Environment)
+                    .eq(pair.environment.as_str()),
+            )
+            .and_where(
+                Expr::col(ScheduleDependencies::OnWorkload)
+                    .eq(on.workload.as_str()),
             )
             .and_where(
                 Expr::col(ScheduleDependencies::OnEnvironment)
-                    .eq(on_environment),
+                    .eq(on.environment.as_str()),
             ))
         .bound()
         .execute(&mut *conn)
@@ -322,8 +321,7 @@ impl Store {
     #[expect(clippy::too_many_arguments, reason = "projection of one event")]
     pub(crate) async fn project_status(
         conn: &mut SqliteConnection,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         status: Status,
         date: Option<Date>,
         today: Date,
@@ -341,15 +339,13 @@ impl Store {
                 }
             }
         }
-        let current = Self::pair_status_in(conn, workload, environment).await?;
+        let current = Self::pair_status_in(conn, pair).await?;
         // Transitions that cannot mean anything are refused with a reason
         // the screen can show, so a slip of the hand changes nothing.
         let refuse = |why: &str| Err(DbError::Invalid(why.to_string()));
         if validate && status == Status::Confirmed {
             if let Some(dep) =
-                Self::unfinished_dependencies_in(conn, workload, environment)
-                    .await?
-                    .first()
+                Self::unfinished_dependencies_in(conn, pair).await?.first()
             {
                 return refuse(&format!(
                     "it waits for {dep}, which has not migrated; agree that date first"
@@ -361,7 +357,7 @@ impl Store {
             let plan =
                 Plan { pairs: &pairs, rules: &rules, blackouts: &blackouts };
             if let (Some(me), Some(start)) =
-                (pairs.iter().find(|p| p.key.is(workload, environment)), date)
+                (pairs.iter().find(|p| p.key == *pair), date)
             {
                 if let Err(why) = plan.check_agreed_date(me, start) {
                     return refuse(&why.to_string());
@@ -431,8 +427,8 @@ impl Store {
                 MigrationStatus::MigratedDate,
             ])
             .values_panic([
-                workload.into(),
-                environment.into(),
+                pair.workload.as_str().into(),
+                pair.environment.as_str().into(),
                 name.into(),
                 confirmed.map(|d| d.to_string()).into(),
                 migrated.map(|d| d.to_string()).into(),
@@ -459,13 +455,13 @@ impl Store {
                 if current.status == Status::Confirmed
                     && current.confirmed_date != date =>
             {
-                "reconfirmed"
+                MigrationEventKind::Reconfirmed
             }
-            Status::Confirmed => "confirmed",
-            Status::Proposed => "unconfirmed",
-            Status::Missed => "missed",
-            Status::Migrated => "migrated",
-            Status::RolledBack => "rolled_back",
+            Status::Confirmed => MigrationEventKind::Confirmed,
+            Status::Proposed => MigrationEventKind::Unconfirmed,
+            Status::Missed => MigrationEventKind::Missed,
+            Status::Migrated => MigrationEventKind::Migrated,
+            Status::RolledBack => MigrationEventKind::RolledBack,
         };
         (Query::insert()
             .into_table(MigrationEvents::Table)
@@ -478,9 +474,9 @@ impl Store {
                 MigrationEvents::Note,
             ])
             .values_panic([
-                workload.into(),
-                environment.into(),
-                event.into(),
+                pair.workload.as_str().into(),
+                pair.environment.as_str().into(),
+                event.as_str().into(),
                 confirmed.or(migrated).or(date).map(|d| d.to_string()).into(),
                 at.to_string().into(),
                 note.into(),
@@ -520,76 +516,26 @@ impl Store {
                 )
                 .await
             }
-            PlanEvent::BlackoutAdded {
-                name,
-                start,
-                end,
-                workload,
-                environment,
-            } => {
-                Self::project_blackout_added(
-                    conn,
-                    &Blackout {
-                        name: name.clone(),
-                        start: *start,
-                        end: *end,
-                        pair: workload
-                            .clone()
-                            .zip(environment.clone())
-                            .map(|(w, e)| PairKey::new(w, e)),
-                    },
-                )
-                .await
+            PlanEvent::BlackoutAdded(b) => {
+                Self::project_blackout_added(conn, &b.clone().into()).await
             }
-            PlanEvent::BlackoutRemoved {
-                name,
-                start,
-                end,
-                workload,
-                environment,
-            } => {
-                Self::project_blackout_removed(
-                    conn,
-                    &Blackout {
-                        name: name.clone(),
-                        start: *start,
-                        end: *end,
-                        pair: workload
-                            .clone()
-                            .zip(environment.clone())
-                            .map(|(w, e)| PairKey::new(w, e)),
-                    },
-                )
-                .await
+            PlanEvent::BlackoutRemoved(b) => {
+                Self::project_blackout_removed(conn, &b.clone().into()).await
             }
-            PlanEvent::PairRuleSet {
-                workload,
-                environment,
-                weekdays,
-                earliest,
-                priority,
-            } => {
+            PlanEvent::PairRuleSet { pair, weekdays, earliest, priority } => {
                 Self::project_pair_rule(
                     conn,
-                    workload,
-                    environment,
+                    pair,
                     pair_weekdays(weekdays)?.as_ref(),
                     *earliest,
                     *priority,
                 )
                 .await
             }
-            PlanEvent::PairPlanSet {
-                workload,
-                environment,
-                wave,
-                duration_days,
-                weight,
-            } => {
+            PlanEvent::PairPlanSet { pair, wave, duration_days, weight } => {
                 Self::project_pair_plan(
                     conn,
-                    workload,
-                    environment,
+                    pair,
                     *wave,
                     *duration_days,
                     *weight,
@@ -602,47 +548,16 @@ impl Store {
             PlanEvent::WaveRemoved { number } => {
                 Self::project_wave_removed(conn, *number).await
             }
-            PlanEvent::DependencyAdded {
-                workload,
-                environment,
-                on_workload,
-                on_environment,
-            } => {
-                Self::project_dependency_added(
-                    conn,
-                    workload,
-                    environment,
-                    on_workload,
-                    on_environment,
-                )
-                .await
+            PlanEvent::DependencyAdded { pair, on } => {
+                Self::project_dependency_added(conn, pair, on).await
             }
-            PlanEvent::DependencyRemoved {
-                workload,
-                environment,
-                on_workload,
-                on_environment,
-            } => {
-                Self::project_dependency_removed(
-                    conn,
-                    workload,
-                    environment,
-                    on_workload,
-                    on_environment,
-                )
-                .await
+            PlanEvent::DependencyRemoved { pair, on } => {
+                Self::project_dependency_removed(conn, pair, on).await
             }
-            PlanEvent::DispositionSet {
-                workload,
-                environment,
-                disposition,
-                source,
-                note,
-            } => {
+            PlanEvent::DispositionSet { pair, disposition, source, note } => {
                 Self::project_disposition(
                     conn,
-                    workload,
-                    environment,
+                    pair,
                     *disposition,
                     *source,
                     note.as_deref(),
@@ -665,17 +580,10 @@ impl Store {
             PlanEvent::WorkloadMerged { alias, into } => {
                 Self::project_merge(conn, alias, into).await
             }
-            PlanEvent::StatusChanged {
-                workload,
-                environment,
-                status,
-                date,
-                note,
-            } => {
+            PlanEvent::StatusChanged { pair, status, date, note } => {
                 Self::project_status(
                     conn,
-                    workload,
-                    environment,
+                    pair,
                     *status,
                     *date,
                     today,

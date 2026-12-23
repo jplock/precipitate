@@ -4,11 +4,10 @@ use crate::api::Gcp;
 use crate::assets::{Asset, Inventory};
 use crate::id::{labels, project, region, rid};
 use crate::{balancers, compute, gke, machines, managed, network};
-use precip_collect::Collector;
+use precip_collect::Collectors;
 use precip_types::scan::Resource;
 use precip_types::{AccountId, Arn, Body, Region};
 use std::collections::HashMap;
-use std::sync::Arc;
 
 /// One scope's assets, already listed: every collector but machine types
 /// reads only these.
@@ -82,16 +81,15 @@ impl Batch {
 
 /// Every collector. Second-stage collectors run after the rest, in this
 /// order.
-pub(crate) fn all() -> Vec<Arc<dyn Collector<Batch>>> {
-    vec![
-        Arc::new(compute::Compute),
-        Arc::new(network::Network),
-        Arc::new(balancers::LoadBalancers),
-        Arc::new(managed::Managed),
+pub(crate) fn all() -> Collectors<Batch> {
+    Collectors::default()
+        .with(compute::Compute)
+        .with(network::Network)
+        .with(balancers::LoadBalancers)
+        .with(managed::Managed)
         // Second stage, in order: each reads what ran before it.
-        Arc::new(machines::MachineTypes),
-        Arc::new(gke::Clusters),
-    ]
+        .with(machines::MachineTypes)
+        .with(gke::Clusters)
 }
 
 #[cfg(test)]
@@ -100,6 +98,7 @@ pub(crate) mod test {
 
     use super::*;
     use precip_collect::http::fake::Script;
+    use std::sync::Arc;
 
     pub(crate) fn batch(assets: serde_json::Value) -> Batch {
         batch_with(assets, Arc::new(Script::default()))

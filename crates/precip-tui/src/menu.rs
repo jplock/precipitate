@@ -1,8 +1,9 @@
 //! Row menus of actions, and exports.
 
 use crate::{App, MergePrompt, Pending, PickerMode, TuiError};
-use precip_db::export;
+use precip_db::export::{ScheduleExport, SizingExport, WorkloadsExport};
 use precip_engine::schedule::Status;
+use precip_types::PairKey;
 use ratatui::widgets::ListState;
 
 /// One thing the user can do from a row menu. Only the actions that make
@@ -118,8 +119,8 @@ impl Action {
 
 pub(crate) struct ActionMenu {
     pub title: String,
-    pub workload: String,
-    pub environment: String,
+    /// The pair the actions are for, when a row is selected.
+    pub pair: Option<PairKey>,
     pub actions: Vec<Action>,
     pub state: ListState,
     /// The action waiting for a second Enter.
@@ -176,43 +177,29 @@ impl App {
         let kind = p.kind;
         self.popups.close::<ExportPrompt>();
         let ext = path.extension().unwrap_or_default().to_lowercase();
+        let workloads = WorkloadsExport(&self.workloads);
+        let sizing = self.sizing.as_ref().map(|v| SizingExport {
+            profile: &v.profile,
+            assumptions: &v.assumptions,
+            result: &v.result,
+            inputs: &v.inputs,
+        });
+        let schedule =
+            self.schedule.as_ref().map(|v| ScheduleExport(&v.schedule));
         let text = match (kind, ext.as_str()) {
-            (ExportKind::Workloads, "csv") => {
-                export::workloads_csv(&self.workloads)
+            (ExportKind::Workloads, "csv") => Some(workloads.csv()),
+            (ExportKind::Workloads, "json") => Some(workloads.json()?),
+            (ExportKind::Sizing, "csv") => sizing.map(|s| s.csv()),
+            (ExportKind::Sizing, "json") => {
+                sizing.map(|s| s.json()).transpose()?
             }
-            (ExportKind::Workloads, "json") => {
-                export::workloads_json(&self.workloads)?
+            (ExportKind::Schedule, "csv") => schedule.map(|s| s.csv()),
+            (ExportKind::Schedule, "json") => {
+                schedule.map(|s| s.json()).transpose()?
             }
-            (ExportKind::Sizing, "csv") => match &self.sizing {
-                Some(v) => export::sizing_csv(&v.inputs.instances, &v.result),
-                None => return Ok(()),
-            },
-            (ExportKind::Sizing, "json") => match &self.sizing {
-                Some(v) => export::sizing_json(
-                    &v.profile,
-                    &v.assumptions,
-                    &v.result,
-                    &v.demand,
-                    &v.inputs,
-                )?,
-                None => return Ok(()),
-            },
-            (ExportKind::Schedule, "csv") => match &self.schedule {
-                Some(v) => export::schedule_csv(&v.schedule),
-                None => return Ok(()),
-            },
-            (ExportKind::Schedule, "json") => match &self.schedule {
-                Some(v) => export::schedule_json(&v.schedule)?,
-                None => return Ok(()),
-            },
-            (ExportKind::Schedule, "ics") => match &self.schedule {
-                Some(v) => export::schedule_ics(
-                    &v.schedule,
-                    &self.context.workspace,
-                    jiff::Timestamp::now(),
-                ),
-                None => return Ok(()),
-            },
+            (ExportKind::Schedule, "ics") => schedule.map(|s| {
+                s.ics(&self.context.workspace, jiff::Timestamp::now())
+            }),
             (_, other) => {
                 self.note(format!(
                     ".{other} is not a format this export knows; use .csv, .json or .ics"
@@ -220,6 +207,7 @@ impl App {
                 return Ok(());
             }
         };
+        let Some(text) = text else { return Ok(()) };
         match std::fs::write(&path, text) {
             Ok(()) => self.note(format!("wrote {path}")),
             Err(e) => self.note(format!("could not write {path}: {e}")),
@@ -230,16 +218,14 @@ impl App {
     pub(crate) fn show_menu(
         &mut self,
         title: String,
-        workload: String,
-        environment: String,
+        pair: Option<PairKey>,
         actions: Vec<Action>,
     ) {
         let mut state = ListState::default();
         state.select(Some(0));
         self.popups.open(ActionMenu {
             title,
-            workload,
-            environment,
+            pair,
             actions,
             state,
             confirming: None,
@@ -260,51 +246,69 @@ impl App {
             m.confirming = Some(action);
             return Ok(());
         }
-        let (w, e) = (m.workload.clone(), m.environment.clone());
+        let pair = m.pair.clone();
         self.popups.close::<ActionMenu>();
-        match action {
-            Action::AgreeDate | Action::ChangeDate => {
+        match (action, pair) {
+            (Action::AgreeDate | Action::ChangeDate, Some(pair)) => {
                 let waiting = match &self.store {
                     Some(store) => tokio::runtime::Handle::current()
-                        .block_on(store.unfinished_dependencies(&w, &e))?,
+                        .block_on(store.unfinished_dependencies(&pair))?,
                     None => Vec::new(),
                 };
                 if let Some(dep) = waiting.first() {
                     self.note(format!(
-                        "{w} / {e} waits for {dep}, which has not migrated; agree that date first"
+                        "{pair} waits for {dep}, which has not migrated; agree that date first"
                     ));
                 } else {
                     self.open_date_picker();
                 }
             }
-            Action::Done => {
-                self.change_status(&w, &e, Status::Migrated, None, None)?
+            (Action::Done, Some(pair)) => {
+                self.change_status(&pair, Status::Migrated, None, None)?
             }
-            Action::DidNotHappen => {
-                self.ask_reason(Pending::Missed { workload: w, environment: e })
+            (Action::DidNotHappen, Some(pair)) => {
+                self.ask_reason(Pending::Missed { pair })
             }
-            Action::RolledBack => {
-                self.change_status(&w, &e, Status::RolledBack, None, None)?
+            (Action::RolledBack, Some(pair)) => {
+                self.change_status(&pair, Status::RolledBack, None, None)?
             }
-            Action::ShowResources => {
+            (Action::ShowResources, _) => {
                 if self.expanded.is_none() {
                     self.toggle_expand()?;
                 }
             }
-            Action::ChangeDisposition => self.open_picker(PickerMode::Pair),
-            Action::PairSettings => self.open_pair_editor(&w, &e)?,
-            Action::MergeInto => {
-                self.popups.open(MergePrompt { alias: w, text: String::new() });
+            (Action::ChangeDisposition, Some(pair)) => {
+                self.open_picker(PickerMode::Pair(pair))
             }
-            Action::DefaultDisposition => {
+            (Action::PairSettings, Some(pair)) => {
+                self.open_pair_editor(&pair)?
+            }
+            (Action::MergeInto, Some(pair)) => {
+                self.popups.open(MergePrompt {
+                    alias: pair.workload,
+                    text: String::new(),
+                });
+            }
+            (Action::DefaultDisposition, _) => {
                 self.open_picker(PickerMode::Default { apply: false });
             }
-            Action::DefaultDispositionApply => {
+            (Action::DefaultDispositionApply, _) => {
                 self.open_picker(PickerMode::Default { apply: true });
             }
-            Action::Regroup => self.regroup()?,
-            Action::Prune => self.prune(true)?,
-            Action::PruneAll => self.prune(false)?,
+            (Action::Regroup, _) => self.regroup()?,
+            (Action::Prune, _) => self.prune(true)?,
+            (Action::PruneAll, _) => self.prune(false)?,
+            (
+                Action::AgreeDate
+                | Action::ChangeDate
+                | Action::Done
+                | Action::DidNotHappen
+                | Action::RolledBack
+                | Action::ChangeDisposition
+                | Action::PairSettings
+                | Action::MergeInto,
+                None,
+            ) => {}
         }
         Ok(())
     }
