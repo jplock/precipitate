@@ -46,6 +46,8 @@ pub enum ScanError {
     Projects(#[source] HttpError),
     #[error("no active projects match the selection")]
     NoProjects,
+    #[error("scan task failed: {0}")]
+    Join(String),
 }
 
 /// Which projects to scan. Saved with each scan so a later scan with no
@@ -156,15 +158,13 @@ async fn scan_with(
         let at_once = at_once.clone();
         tasks.spawn(async move {
             let _permit = at_once.acquire().await;
-            scan_batch(gcp, &scope, &projects, &progress).await
+            let scanned = scan_batch(gcp, &scope, &projects, &progress).await;
+            (scope, scanned)
         });
     }
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok(scanned) => scanned.add_to(&mut scan),
-            Err(e) => tracing::error!(error = %e, "project scan task failed"),
-        }
-    }
+    Scanned::join_into(tasks, &mut scan)
+        .await
+        .map_err(|e| ScanError::Join(e.to_string()))?;
     scan.targets.sort_by(|a, b| a.account_id.cmp(&b.account_id));
     let scan = scan.finish();
     tracing::info!(
@@ -501,6 +501,30 @@ mod tests {
             "{why}"
         );
         assert_eq!(status[1], ("b", &TargetStatus::Scanned));
+    }
+
+    /// Project `a` lists fine, so the scan would look complete without `b`.
+    #[test]
+    fn a_crashed_project_task_fails_the_scan() {
+        let script = Script::routes(vec![
+            ("tokeninfo", status(400, serde_json::json!({}))),
+            (
+                "projects:search",
+                ok(serde_json::json!({"projects": [
+                    {"name": "projects/1", "projectId": "a", "state": "ACTIVE"},
+                    {"name": "projects/2", "projectId": "b", "state": "ACTIVE"},
+                ]})),
+            ),
+            ("projects/a/assets", ok(serde_json::json!({}))),
+        ])
+        .panicking_on("projects/b/assets");
+        let err = block_on(scan_with(
+            &Gcp::fake(Arc::new(script)),
+            &Options::default(),
+            &Progress::default(),
+        ))
+        .unwrap_err();
+        assert!(matches!(err, ScanError::Join(_)), "{err:?}");
     }
 
     #[test]

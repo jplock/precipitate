@@ -338,6 +338,7 @@ pub mod fake {
     pub struct Script {
         queue: Mutex<Vec<Canned>>,
         routes: Vec<(String, Canned)>,
+        panic_on: Option<String>,
         sent: Mutex<Vec<Sent>>,
     }
 
@@ -358,6 +359,13 @@ pub mod fake {
             }
         }
 
+        /// Panic on a request whose URL contains `text`, as a bug in the
+        /// calling task would.
+        pub fn panicking_on(mut self, text: &str) -> Self {
+            self.panic_on = Some(text.to_string());
+            self
+        }
+
         pub fn sent(&self) -> Vec<Sent> {
             self.sent.lock().map(|s| s.clone()).unwrap_or_default()
         }
@@ -374,6 +382,10 @@ pub mod fake {
             headers: HeaderMap,
         ) -> BoxFuture<'a, Result<Reply, reqwest::Error>> {
             let url = request.url.to_string();
+            assert!(
+                !self.panic_on.as_ref().is_some_and(|t| url.contains(t)),
+                "scripted panic on {url}"
+            );
             let routed = self
                 .routes
                 .iter()
