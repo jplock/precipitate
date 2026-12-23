@@ -5,6 +5,7 @@ use precip_db::Trigger;
 use precip_engine::schedule::{
     Blackout, GlobalRules, PairInput, Wave, Weekdays, holidays,
 };
+use precip_types::PairKey;
 use ratatui::widgets::ListState;
 
 /// Picker for the global weekday rule: three presets, then each day of
@@ -290,7 +291,7 @@ pub(crate) struct HolidayPicker {
 
 /// Pick another pair for the open pair editor to depend on.
 pub(crate) struct DependsPicker {
-    pub candidates: Vec<precip_types::PairKey>,
+    pub candidates: Vec<PairKey>,
     pub state: ListState,
 }
 
@@ -518,7 +519,7 @@ impl App {
                     self.note("the year should look like 2027");
                     return Ok(());
                 };
-                let holidays = holidays::us_federal(year);
+                let holidays = holidays::Holiday::us_federal(year);
                 let chosen = vec![true; holidays.len()];
                 let mut state = ListState::default();
                 state.select(Some(0));
@@ -588,32 +589,29 @@ impl App {
 
     pub(crate) fn open_pair_editor(
         &mut self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
     ) -> Result<(), TuiError> {
         let Some(store) = &self.store else { return Ok(()) };
         let rt = tokio::runtime::Handle::current();
-        let Some(pair) = rt
+        let Some(input) = rt
             .block_on(store.schedule_inputs())?
             .into_iter()
-            .find(|p| p.key.is(workload, environment))
+            .find(|p| p.key == *pair)
         else {
             self.note(format!(
-                "{workload} / {environment} is not migrating (retire or retain), so it has no migration settings"
+                "{pair} is not migrating (retire or retain), so it has no migration settings"
             ));
             return Ok(());
         };
         let freezes = rt
             .block_on(store.blackouts())?
             .into_iter()
-            .filter(|b| {
-                b.pair.as_ref().is_some_and(|p| p.is(workload, environment))
-            })
+            .filter(|b| b.pair.as_ref() == Some(pair))
             .collect();
         let mut state = ListState::default();
         state.select(Some(1));
         let mut ed = PairEditor {
-            pair,
+            pair: input,
             freezes,
             rows: Vec::new(),
             state,
@@ -630,17 +628,14 @@ impl App {
         let Some(store) = &self.store else { return Ok(()) };
         let p = ed.pair.clone();
         let rt = tokio::runtime::Handle::current();
-        let (w, e) = (p.key.workload.as_str(), p.key.environment.as_str());
         rt.block_on(store.set_pair_rule(
-            w,
-            e,
+            &p.key,
             p.weekdays.as_ref(),
             p.earliest,
             p.priority,
         ))?;
         rt.block_on(store.set_pair_plan(
-            w,
-            e,
+            &p.key,
             p.wave,
             p.duration.get(),
             p.weight.get(),
@@ -716,7 +711,7 @@ impl App {
             PairRow::AddDependency => {
                 let me = ed.pair.key.clone();
                 let have = ed.pair.depends_on.clone();
-                let candidates: Vec<precip_types::PairKey> = rt
+                let candidates: Vec<PairKey> = rt
                     .block_on(store.schedule_inputs())?
                     .into_iter()
                     .map(|p| p.key)
@@ -739,12 +734,7 @@ impl App {
                 ed.confirming_delete = false;
                 ed.rebuild_rows();
                 let me = ed.pair.key.clone();
-                rt.block_on(store.remove_dependency(
-                    me.workload.as_str(),
-                    me.environment.as_str(),
-                    dep.workload.as_str(),
-                    dep.environment.as_str(),
-                ))?;
+                rt.block_on(store.remove_dependency(&me, &dep))?;
                 self.note(format!("{me} no longer waits for {dep}"));
                 return self.recompute_schedule(Trigger::RuleChange);
             }
@@ -862,12 +852,8 @@ impl App {
         let me = ed.pair.key.clone();
         ed.pair.depends_on.push(chosen.clone());
         ed.rebuild_rows();
-        tokio::runtime::Handle::current().block_on(store.add_dependency(
-            me.workload.as_str(),
-            me.environment.as_str(),
-            chosen.workload.as_str(),
-            chosen.environment.as_str(),
-        ))?;
+        tokio::runtime::Handle::current()
+            .block_on(store.add_dependency(&me, chosen))?;
         self.note(format!("{me} now waits for {chosen}"));
         self.recompute_schedule(Trigger::RuleChange)
     }

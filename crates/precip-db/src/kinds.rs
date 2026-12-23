@@ -57,7 +57,7 @@ precip_types::named_enum! {
 
 precip_types::named_enum! {
     /// One entry in a pair's migration history.
-    pub enum MigrationEventKind {
+    pub(crate) enum MigrationEventKind {
         Confirmed = "confirmed",
         /// A second confirmation that replaced an agreed date.
         Reconfirmed = "reconfirmed",

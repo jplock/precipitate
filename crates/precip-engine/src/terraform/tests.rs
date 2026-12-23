@@ -256,14 +256,15 @@ fn rendered() -> String {
 
 /// The pair's Terraform over the fixture's resources and `members`.
 fn render_with(f: &Fixture, members: Vec<WorkloadMember>) -> String {
-    render(&Input {
-        resources: &precip_types::resource_map(f.resources.iter().cloned())
+    Input {
+        resources: &ResourceMap::unique(f.resources.iter().cloned())
             .expect("fixture ARNs are unique"),
         relationships: &f.relationships.iter().cloned().collect(),
-        members: &precip_types::member_map(members)
+        members: &MemberMap::unique(members)
             .expect("fixture placements are unique"),
         pair: &pair(),
-    })
+    }
+    .render()
 }
 
 /// The block of `kind` labelled `label`, as HCL parsed back.

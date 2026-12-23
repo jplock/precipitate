@@ -3,10 +3,11 @@
 use jiff::civil::Date;
 use precip_db::{Store, Trigger};
 use precip_engine::schedule::gantt::Gantt;
-use precip_engine::schedule::{Blackout, Status, day_name, holidays};
+use precip_engine::schedule::holidays::Holiday;
+use precip_engine::schedule::{Blackout, Status, day_name};
 use precip_types::PairKey;
 
-use crate::cli::{PairArgs, ScheduleCommand, TargetEnd};
+use crate::cli::{ScheduleCommand, TargetEnd};
 use crate::print_line;
 
 /// Print the schedule: the version the last change produced, or a fresh
@@ -157,9 +158,9 @@ pub(crate) async fn run(
                 name,
                 start,
                 end: end.unwrap_or(start),
-                pair: workload
-                    .zip(environment)
-                    .map(|(w, e)| PairKey::new(w, e)),
+                pair: workload.zip(environment).map(
+                    |(workload, environment)| PairKey { workload, environment },
+                ),
             };
             if remove {
                 store.remove_blackout(&b).await?;
@@ -196,7 +197,7 @@ pub(crate) async fn run(
                 .unwrap_or_default()
             };
             let (only, skip) = (names(only), names(skip));
-            let chosen: Vec<_> = holidays::us_federal(year)
+            let chosen: Vec<_> = Holiday::us_federal(year)
                 .into_iter()
                 .filter(|h| {
                     let n = h.name.to_lowercase();
@@ -214,33 +215,19 @@ pub(crate) async fn run(
                 country.eq_ignore_ascii_case("us"),
                 "only US federal holidays are built in"
             );
-            for h in holidays::us_federal(year) {
+            for h in Holiday::us_federal(year) {
                 out!("{}  {}", h.date, h.name);
             }
         }
         ScheduleCommand::Rule { pair, weekdays, earliest, priority } => {
             let days = weekdays.filter(|w| !w.is_any());
             store
-                .set_pair_rule(
-                    &pair.workload,
-                    &pair.environment,
-                    days.as_ref(),
-                    earliest,
-                    priority,
-                )
+                .set_pair_rule(&pair.into(), days.as_ref(), earliest, priority)
                 .await?;
             print_schedule(store, None).await?;
         }
         ScheduleCommand::Plan { pair, wave, duration, weight } => {
-            store
-                .set_pair_plan(
-                    &pair.workload,
-                    &pair.environment,
-                    wave,
-                    duration,
-                    weight,
-                )
-                .await?;
+            store.set_pair_plan(&pair.into(), wave, duration, weight).await?;
             print_schedule(store, None).await?;
         }
         ScheduleCommand::Wave { number, name, target_end, remove } => {
@@ -253,25 +240,28 @@ pub(crate) async fn run(
             print_schedule(store, None).await?;
         }
         ScheduleCommand::Depends { pair, on_workload, on_environment } => {
-            store
-                .add_dependency(
-                    &pair.workload,
-                    &pair.environment,
-                    &on_workload,
-                    &on_environment,
-                )
-                .await?;
+            let on =
+                PairKey { workload: on_workload, environment: on_environment };
+            store.add_dependency(&pair.into(), &on).await?;
             print_schedule(store, None).await?;
         }
         ScheduleCommand::Confirm { pair, date, reason } => {
-            set_status(store, &pair, Status::Confirmed, Some(date), reason)
-                .await?;
+            set_status(
+                store,
+                &pair.into(),
+                Status::Confirmed,
+                Some(date),
+                reason,
+            )
+            .await?;
         }
         ScheduleCommand::Migrated { pair, date } => {
-            set_status(store, &pair, Status::Migrated, date, None).await?;
+            set_status(store, &pair.into(), Status::Migrated, date, None)
+                .await?;
         }
         ScheduleCommand::Missed { pair, reason } => {
-            set_status(store, &pair, Status::Missed, None, reason).await?;
+            set_status(store, &pair.into(), Status::Missed, None, reason)
+                .await?;
         }
         ScheduleCommand::Reasons => {
             for r in precip_db::RESCHEDULE_REASONS {
@@ -279,7 +269,8 @@ pub(crate) async fn run(
             }
         }
         ScheduleCommand::RolledBack { pair, note } => {
-            set_status(store, &pair, Status::RolledBack, None, note).await?;
+            set_status(store, &pair.into(), Status::RolledBack, None, note)
+                .await?;
         }
         ScheduleCommand::Verify => {
             let Some(latest) = store.list_scans().await?.into_iter().next()
@@ -292,9 +283,8 @@ pub(crate) async fn run(
             }
             for f in findings {
                 out!(
-                    "{} / {}: marked migrated but {} resource(s) still in scan #{}",
-                    f.workload,
-                    f.environment,
+                    "{}: marked migrated but {} resource(s) still in scan #{}",
+                    f.pair,
                     f.remaining,
                     latest.seq
                 );
@@ -309,7 +299,7 @@ pub(crate) async fn run(
                 out!(
                     "{}  {}{}",
                     e.at.strftime("%Y-%m-%d %H:%M"),
-                    e.event.describe(),
+                    e.describe(),
                     e.ends
                         .map(|d| format!("   -> ends {d}"))
                         .unwrap_or_default()
@@ -342,21 +332,12 @@ pub(crate) async fn run(
 /// Record a pair's new status from today, then show the schedule.
 async fn set_status(
     store: &Store,
-    pair: &PairArgs,
+    pair: &PairKey,
     status: Status,
     date: Option<Date>,
     note: Option<String>,
 ) -> anyhow::Result<()> {
-    store
-        .set_pair_status(
-            &pair.workload,
-            &pair.environment,
-            status,
-            date,
-            today(),
-            note.as_deref(),
-        )
-        .await?;
+    store.set_pair_status(pair, status, date, today(), note.as_deref()).await?;
     print_schedule(store, None).await
 }
 

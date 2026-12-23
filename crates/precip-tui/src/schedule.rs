@@ -3,6 +3,7 @@
 use crate::{Action, App, TuiError};
 use precip_db::Trigger;
 use precip_engine::schedule::{Blackout, GlobalRules, Schedule, Slot, Status};
+use precip_types::PairKey;
 use ratatui::widgets::ListState;
 
 /// The computed migration calendar and the controls over it.
@@ -22,8 +23,8 @@ pub(crate) struct ScheduleView {
 /// What a reason is being asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Pending {
-    Missed { workload: String, environment: String },
-    Reconfirm { workload: String, environment: String, date: jiff::civil::Date },
+    Missed { pair: PairKey },
+    Reconfirm { pair: PairKey, date: jiff::civil::Date },
 }
 
 /// Why an agreed date moved: the usual reasons, or typed.
@@ -48,7 +49,7 @@ pub(crate) struct HistoryView {
 
 /// Picker for confirming a date: the proposed date and its alternatives.
 pub(crate) struct DatePicker {
-    pub pair: precip_types::PairKey,
+    pub pair: PairKey,
     pub dates: Vec<jiff::civil::Date>,
     /// True when a confirmed date is being replaced by another.
     pub replacing: bool,
@@ -99,7 +100,7 @@ pub(crate) fn parse_freeze(
     name: &str,
     from: &str,
     to: &str,
-    pair: Option<precip_types::PairKey>,
+    pair: Option<PairKey>,
 ) -> Result<Blackout, String> {
     if name.is_empty() {
         return Err("the freeze needs a name".into());
@@ -195,23 +196,15 @@ impl App {
 
     pub(crate) fn change_status(
         &mut self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         status: Status,
         date: Option<jiff::civil::Date>,
         note: Option<&str>,
     ) -> Result<(), TuiError> {
         let Some(store) = &self.store else { return Ok(()) };
         let today = jiff::ZonedDateTime::now().date();
-        let result =
-            tokio::runtime::Handle::current().block_on(store.set_pair_status(
-                workload,
-                environment,
-                status,
-                date,
-                today,
-                note,
-            ));
+        let result = tokio::runtime::Handle::current()
+            .block_on(store.set_pair_status(pair, status, date, today, note));
         match result {
             Ok(()) => {
                 let what = match status {
@@ -222,13 +215,13 @@ impl App {
                     Status::RolledBack => "rolled back, a new date is proposed",
                 };
                 self.note(format!(
-                    "{workload} / {environment}: {what}{}",
+                    "{pair}: {what}{}",
                     date.map(|d| format!(" ({d})")).unwrap_or_default()
                 ));
                 self.recompute_schedule(Trigger::StatusChange)?;
             }
             Err(precip_db::DbError::Invalid(msg)) => {
-                self.note(format!("{workload} / {environment}: {msg}"));
+                self.note(format!("{pair}: {msg}"));
             }
             Err(e) => return Err(e.into()),
         }
@@ -266,21 +259,15 @@ impl App {
             return Ok(());
         };
         match p.pending {
-            Pending::Missed { workload, environment } => self.change_status(
-                &workload,
-                &environment,
-                Status::Missed,
-                None,
+            Pending::Missed { pair } => {
+                self.change_status(&pair, Status::Missed, None, Some(&reason))
+            }
+            Pending::Reconfirm { pair, date } => self.change_status(
+                &pair,
+                Status::Confirmed,
+                Some(date),
                 Some(&reason),
             ),
-            Pending::Reconfirm { workload, environment, date } => self
-                .change_status(
-                    &workload,
-                    &environment,
-                    Status::Confirmed,
-                    Some(date),
-                    Some(&reason),
-                ),
         }
     }
 
@@ -290,36 +277,26 @@ impl App {
         let Some(v) = &self.schedule else { return };
         let Some(i) = v.selected.selected() else { return };
         let today = v.today;
-        let (workload, environment, actions) =
-            if let Some(slot) = v.schedule.slots.get(i) {
-                let mut actions = Vec::new();
-                if slot.agreed {
-                    actions.push(Action::ChangeDate);
-                    actions.push(Action::Done);
-                    if slot.date <= today {
-                        actions.push(Action::DidNotHappen);
-                    }
-                } else {
-                    actions.push(Action::AgreeDate);
-                    actions.push(Action::Done);
+        let (pair, actions) = if let Some(slot) = v.schedule.slots.get(i) {
+            let mut actions = Vec::new();
+            if slot.agreed {
+                actions.push(Action::ChangeDate);
+                actions.push(Action::Done);
+                if slot.date <= today {
+                    actions.push(Action::DidNotHappen);
                 }
-                actions.push(Action::PairSettings);
-                (
-                    slot.pair.workload.to_string(),
-                    slot.pair.environment.to_string(),
-                    actions,
-                )
-            } else if let Some(f) = v.findings.get(i - v.schedule.slots.len()) {
-                (
-                    f.workload.clone(),
-                    f.environment.clone(),
-                    vec![Action::RolledBack],
-                )
             } else {
-                return;
-            };
-        let title = format!("{workload} / {environment}");
-        self.show_menu(title, workload, environment, actions);
+                actions.push(Action::AgreeDate);
+                actions.push(Action::Done);
+            }
+            actions.push(Action::PairSettings);
+            (slot.pair.clone(), actions)
+        } else if let Some(f) = v.findings.get(i - v.schedule.slots.len()) {
+            (f.pair.clone(), vec![Action::RolledBack])
+        } else {
+            return;
+        };
+        self.show_menu(pair.to_string(), Some(pair), actions);
     }
 
     pub(crate) fn open_history(&mut self) -> Result<(), TuiError> {
@@ -361,17 +338,11 @@ impl App {
         else {
             return Ok(());
         };
-        let (w, e) =
-            (p.pair.workload.to_string(), p.pair.environment.to_string());
         if p.replacing {
-            self.ask_reason(Pending::Reconfirm {
-                workload: w,
-                environment: e,
-                date: d,
-            });
+            self.ask_reason(Pending::Reconfirm { pair: p.pair, date: d });
             Ok(())
         } else {
-            self.change_status(&w, &e, Status::Confirmed, Some(d), None)
+            self.change_status(&p.pair, Status::Confirmed, Some(d), None)
         }
     }
 }

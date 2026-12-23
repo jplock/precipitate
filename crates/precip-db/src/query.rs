@@ -1,6 +1,7 @@
 //! How the store runs SQL: every statement is built with sea-query and
 //! bound in one step, and typed columns are parsed in one place.
 
+use precip_types::PairKey;
 use sea_query::SqliteQueryBuilder;
 use sea_query_sqlx::{SqlxBinder, SqlxValues};
 use sqlx::Row;
@@ -33,6 +34,9 @@ pub(crate) trait RowExt {
     where
         T: FromStr,
         DbError: From<T::Err>;
+
+    /// The pair in the `workload` and `environment` columns.
+    fn pair(&self) -> Result<PairKey, DbError>;
 }
 
 impl RowExt for SqliteRow {
@@ -52,5 +56,12 @@ impl RowExt for SqliteRow {
         self.try_get::<Option<String>, _>(column)?
             .map(|s| s.parse().map_err(DbError::from))
             .transpose()
+    }
+
+    fn pair(&self) -> Result<PairKey, DbError> {
+        Ok(PairKey {
+            workload: self.parsed("workload")?,
+            environment: self.parsed("environment")?,
+        })
     }
 }

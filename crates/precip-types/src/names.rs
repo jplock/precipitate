@@ -194,11 +194,22 @@ string_name!(
     Region
 );
 string_name!(
+    /// A scan's unique id.
+    ScanId
+);
+string_name!(
     /// A resource's unique id: an Amazon Resource Name, a lowercased
     /// Azure resource id, a Google Cloud full resource name or an OCI
     /// OCID.
     Arn
 );
+
+impl ScanId {
+    /// A new id. Ids made later sort after earlier ones.
+    pub(crate) fn generate() -> Self {
+        Self(uuid::Uuid::now_v7().to_string())
+    }
+}
 
 impl Region {
     /// The region of resources that belong to no region, such as accounts.

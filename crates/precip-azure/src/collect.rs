@@ -3,12 +3,11 @@
 use crate::arm::Arm;
 use crate::id::{rid, tags};
 use crate::{compute, groups, managed, network, skus};
-use precip_collect::{CollectError, Collector};
+use precip_collect::{CollectError, Collectors};
 use precip_types::scan::Resource;
 use precip_types::{AccountId, Body, Region};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::sync::Arc;
 
 /// One batch of subscriptions, scanned together: Resource Graph answers
 /// for up to 1,000 subscriptions per query.
@@ -60,14 +59,13 @@ impl Base {
 
 /// Every collector. Second-stage collectors run after the rest, in this
 /// order.
-pub(crate) fn all() -> Vec<Arc<dyn Collector<Batch>>> {
-    vec![
-        Arc::new(compute::Compute),
-        Arc::new(network::Network),
-        Arc::new(network::LoadBalancers),
-        Arc::new(managed::Managed),
+pub(crate) fn all() -> Collectors<Batch> {
+    Collectors::default()
+        .with(compute::Compute)
+        .with(network::Network)
+        .with(network::LoadBalancers)
+        .with(managed::Managed)
         // Second stage, in order: each reads what ran before it.
-        Arc::new(skus::Skus),
-        Arc::new(groups::ResourceGroups),
-    ]
+        .with(skus::Skus)
+        .with(groups::ResourceGroups)
 }

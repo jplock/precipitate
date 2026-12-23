@@ -3,12 +3,13 @@
 
 use crate::{Action, App, Tab, TuiError};
 use precip_db::{DbError, DispositionChange, MemberDetail, WorkloadSummary};
-use precip_types::Disposition;
+use precip_types::{Disposition, EnvName, PairKey, WorkloadName};
 use ratatui::widgets::ListState;
+use std::collections::BTreeSet;
 
 /// Typing the workload a name folds into.
 pub(crate) struct MergePrompt {
-    pub alias: String,
+    pub alias: WorkloadName,
     pub text: String,
 }
 
@@ -17,40 +18,36 @@ pub(crate) struct MergePrompt {
 /// merge renames the workload and keeps each resource's environment.
 pub(crate) fn merge_preview(
     workloads: &[WorkloadSummary],
-    alias: &str,
-    into: &str,
-) -> Vec<(String, bool)> {
-    let mut envs: Vec<&str> = workloads
+    alias: &WorkloadName,
+    into: &WorkloadName,
+) -> Vec<(EnvName, bool)> {
+    let envs: BTreeSet<&EnvName> = workloads
         .iter()
-        .filter(|w| w.workload == alias)
-        .map(|w| w.environment.as_str())
+        .filter(|w| w.pair.workload == *alias)
+        .map(|w| &w.pair.environment)
         .collect();
-    envs.sort_unstable();
-    envs.dedup();
     envs.into_iter()
         .map(|env| {
-            let exists = workloads
-                .iter()
-                .any(|w| w.workload == into && w.environment == env);
-            (env.to_string(), exists)
+            let exists = workloads.iter().any(|w| {
+                w.pair.workload == *into && w.pair.environment == *env
+            });
+            (env.clone(), exists)
         })
         .collect()
 }
 
 /// What the disposition picker sets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PickerMode {
-    Pair,
+    /// One pair's disposition.
+    Pair(PairKey),
     /// The default for new pairs; `apply` also changes untouched pairs.
-    Default {
-        apply: bool,
-    },
+    Default { apply: bool },
 }
 
 /// A workload and environment pair opened to show its resources.
 pub(crate) struct Expanded {
-    pub workload: String,
-    pub environment: String,
+    pub pair: PairKey,
     pub members: Vec<MemberDetail>,
     pub selected: ratatui::widgets::TableState,
     pub history: Vec<DispositionChange>,
@@ -58,8 +55,6 @@ pub(crate) struct Expanded {
 
 /// The disposition picker, open over the Workloads tab.
 pub(crate) struct DispositionPicker {
-    pub workload: String,
-    pub environment: String,
     pub mode: PickerMode,
     pub state: ListState,
 }
@@ -105,65 +100,49 @@ impl App {
         };
         let Some(w) = self.workloads.get(i) else { return Ok(()) };
         let rt = tokio::runtime::Handle::current();
-        let members = rt.block_on(store.pair_members(
-            &scan.id,
-            &w.workload,
-            &w.environment,
-        ))?;
-        let history = rt
-            .block_on(store.disposition_history(&w.workload, &w.environment))?;
+        let members = rt.block_on(store.pair_members(&scan.id, &w.pair))?;
+        let history = rt.block_on(store.disposition_history(&w.pair))?;
         let mut selected = ratatui::widgets::TableState::default();
         if !members.is_empty() {
             selected.select(Some(0));
         }
-        self.expanded = Some(Expanded {
-            workload: w.workload.clone(),
-            environment: w.environment.clone(),
-            members,
-            selected,
-            history,
-        });
+        self.expanded =
+            Some(Expanded { pair: w.pair.clone(), members, selected, history });
         Ok(())
     }
 
     /// The pair the user is acting on: the open one, else the selected row.
-    pub(crate) fn current_pair(&self) -> Option<(String, String, Disposition)> {
+    pub(crate) fn current_pair(&self) -> Option<PairKey> {
         if let Some(x) = &self.expanded {
-            let d = self
+            return self
                 .workloads
                 .iter()
-                .find(|w| {
-                    w.workload == x.workload && w.environment == x.environment
-                })
-                .map(|w| w.disposition)?;
-            return Some((x.workload.clone(), x.environment.clone(), d));
+                .find(|w| w.pair == x.pair)
+                .map(|w| w.pair.clone());
         }
         let w = self.workloads.get(self.workload_selected.selected()?)?;
-        Some((w.workload.clone(), w.environment.clone(), w.disposition))
+        Some(w.pair.clone())
     }
 
     pub(crate) fn open_picker(&mut self, mode: PickerMode) {
-        let (workload, environment, current) = match mode {
-            PickerMode::Pair => {
-                let Some(pair) = self.current_pair() else { return };
-                pair
+        let current = match &mode {
+            PickerMode::Pair(pair) => {
+                let Some(w) = self.workloads.iter().find(|w| w.pair == *pair)
+                else {
+                    return;
+                };
+                w.disposition
             }
             PickerMode::Default { .. } => {
                 let Some(store) = &self.store else { return };
-                let current = tokio::runtime::Handle::current()
+                tokio::runtime::Handle::current()
                     .block_on(store.default_disposition())
-                    .unwrap_or(Disposition::Replatform);
-                (String::new(), String::new(), current)
+                    .unwrap_or(Disposition::Replatform)
             }
         };
         let mut state = ListState::default();
         state.select(DISPOSITIONS.iter().position(|d| *d == current));
-        self.popups.open(DispositionPicker {
-            workload,
-            environment,
-            mode,
-            state,
-        });
+        self.popups.open(DispositionPicker { mode, state });
     }
 
     pub(crate) fn apply_picker(&mut self) -> Result<(), TuiError> {
@@ -174,19 +153,11 @@ impl App {
         let Some(store) = &self.store else { return Ok(()) };
         let chosen = DISPOSITIONS[i];
         let rt = tokio::runtime::Handle::current();
-        match p.mode {
-            PickerMode::Pair => {
-                rt.block_on(store.set_disposition(
-                    &p.workload,
-                    &p.environment,
-                    chosen,
-                ))?;
-                self.note(format!(
-                    "{} / {}: disposition set to {}",
-                    p.workload,
-                    p.environment,
-                    chosen.as_str()
-                ));
+        let pair = match p.mode {
+            PickerMode::Pair(pair) => {
+                rt.block_on(store.set_disposition(&pair, chosen))?;
+                self.note(format!("{pair}: disposition set to {chosen}"));
+                Some(pair)
             }
             PickerMode::Default { apply } => {
                 rt.block_on(store.set_default_disposition(chosen, apply))?;
@@ -199,15 +170,16 @@ impl App {
                         ""
                     }
                 ));
+                None
             }
-        }
+        };
         self.refresh()?;
         if self.expanded.is_some() {
             // Reload so the history pane shows the change.
             self.expanded = None;
-            self.workload_selected.select(self.workloads.iter().position(
-                |w| w.workload == p.workload && w.environment == p.environment,
-            ));
+            let row = pair
+                .and_then(|p| self.workloads.iter().position(|w| w.pair == p));
+            self.workload_selected.select(row);
             self.toggle_expand()?;
         }
         Ok(())
@@ -256,11 +228,10 @@ impl App {
             Action::Prune,
             Action::PruneAll,
         ]);
-        let (title, workload, environment) = match pair {
-            Some((w, e, _)) => (format!("{w} / {e}"), w, e),
-            None => ("Workloads".to_string(), String::new(), String::new()),
-        };
-        self.show_menu(title, workload, environment, actions);
+        let title = pair
+            .as_ref()
+            .map_or_else(|| "Workloads".to_string(), PairKey::to_string);
+        self.show_menu(title, pair, actions);
     }
 
     pub(crate) fn regroup(&mut self) -> Result<(), TuiError> {
@@ -298,8 +269,8 @@ impl App {
     pub(crate) fn apply_merge(&mut self) -> Result<(), TuiError> {
         let Some(p) = self.popups.close::<MergePrompt>() else { return Ok(()) };
         let Some(store) = &self.store else { return Ok(()) };
-        let into = p.text.trim().to_string();
-        if into.is_empty() {
+        let into = WorkloadName::from(p.text.trim());
+        if into.as_str().is_empty() {
             self.note("type the workload this name belongs to");
             return Ok(());
         }
@@ -326,12 +297,10 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use precip_types::Disposition;
 
     fn pair(workload: &str, environment: &str) -> WorkloadSummary {
         WorkloadSummary {
-            workload: workload.into(),
-            environment: environment.into(),
+            pair: PairKey::new(workload, environment),
             disposition: Disposition::Rehost,
             resources: 1,
             accounts: Vec::new(),
@@ -348,14 +317,14 @@ mod tests {
             pair("other", "dev"),
         ];
         assert_eq!(
-            merge_preview(&all, "inbox", "ai"),
-            [("dev".to_string(), false), ("prod".to_string(), true)]
+            merge_preview(&all, &"inbox".into(), &"ai".into()),
+            [("dev".into(), false), ("prod".into(), true)]
         );
         assert_eq!(
-            merge_preview(&all, "inbox", ""),
-            [("dev".to_string(), false), ("prod".to_string(), false)],
+            merge_preview(&all, &"inbox".into(), &"".into()),
+            [("dev".into(), false), ("prod".into(), false)],
             "nothing typed yet"
         );
-        assert!(merge_preview(&all, "gone", "ai").is_empty());
+        assert!(merge_preview(&all, &"gone".into(), &"ai".into()).is_empty());
     }
 }

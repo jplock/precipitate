@@ -7,7 +7,7 @@ use jiff::civil::Date;
 use precip_engine::schedule::{
     Blackout, GlobalRules, PairState, Status, Weekdays,
 };
-use precip_types::PairKey;
+use precip_types::{EnvName, PairKey, WorkloadName};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
@@ -28,20 +28,67 @@ pub(crate) fn pair_weekdays(spec: &str) -> Result<Option<Weekdays>, DbError> {
     Ok(Some(spec.parse()?))
 }
 
-/// A pair from two of a row's columns.
-pub(crate) fn pair_of(
-    r: &SqliteRow,
-    workload: &str,
-    environment: &str,
-) -> Result<PairKey, DbError> {
-    Ok(PairKey::new(
-        r.try_get::<String, _>(workload)?,
-        r.try_get::<String, _>(environment)?,
-    ))
-}
-
 pub(crate) fn parse_date(s: &str) -> Result<Date, DbError> {
     Ok(s.parse::<Date>()?)
+}
+
+/// How a dependency's second pair is stored: beside the first, under its
+/// own keys.
+#[derive(Serialize, Deserialize)]
+#[serde(remote = "PairKey")]
+struct OnPair {
+    #[serde(rename = "on_workload")]
+    workload: WorkloadName,
+    #[serde(rename = "on_environment")]
+    environment: EnvName,
+}
+
+/// A freeze as the log stores it, with null names when it covers every
+/// pair.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredBlackout {
+    name: String,
+    start: Date,
+    end: Date,
+    workload: Option<WorkloadName>,
+    environment: Option<EnvName>,
+}
+
+impl StoredBlackout {
+    /// Which pair the freeze is for, as the end of a sentence.
+    fn scope(&self) -> String {
+        match (&self.workload, &self.environment) {
+            (Some(w), Some(e)) => format!(" for {w} / {e}"),
+            _ => String::new(),
+        }
+    }
+}
+
+impl From<&Blackout> for StoredBlackout {
+    fn from(b: &Blackout) -> Self {
+        let (workload, environment) =
+            b.pair.clone().map(|p| (p.workload, p.environment)).unzip();
+        Self {
+            name: b.name.clone(),
+            start: b.start,
+            end: b.end,
+            workload,
+            environment,
+        }
+    }
+}
+
+impl From<StoredBlackout> for Blackout {
+    fn from(b: StoredBlackout) -> Self {
+        Self {
+            name: b.name,
+            start: b.start,
+            end: b.end,
+            pair: b.workload.zip(b.environment).map(
+                |(workload, environment)| PairKey { workload, environment },
+            ),
+        }
+    }
 }
 
 /// One change to the plan. The log of these is the source of truth; the
@@ -49,7 +96,7 @@ pub(crate) fn parse_date(s: &str) -> Result<Date, DbError> {
 /// it, and every applied event yields a new schedule version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum PlanEvent {
+pub(crate) enum PlanEvent {
     RulesSet {
         per_day: u32,
         per_week: u32,
@@ -59,30 +106,18 @@ pub enum PlanEvent {
         target_end: Option<Date>,
         nonprod_before_prod: bool,
     },
-    BlackoutAdded {
-        name: String,
-        start: Date,
-        end: Date,
-        workload: Option<String>,
-        environment: Option<String>,
-    },
-    BlackoutRemoved {
-        name: String,
-        start: Date,
-        end: Date,
-        workload: Option<String>,
-        environment: Option<String>,
-    },
+    BlackoutAdded(StoredBlackout),
+    BlackoutRemoved(StoredBlackout),
     PairRuleSet {
-        workload: String,
-        environment: String,
+        #[serde(flatten)]
+        pair: PairKey,
         weekdays: String,
         earliest: Option<Date>,
         priority: i32,
     },
     PairPlanSet {
-        workload: String,
-        environment: String,
+        #[serde(flatten)]
+        pair: PairKey,
         wave: u32,
         duration_days: u32,
         weight: u32,
@@ -97,27 +132,27 @@ pub enum PlanEvent {
         number: u32,
     },
     DependencyAdded {
-        workload: String,
-        environment: String,
-        on_workload: String,
-        on_environment: String,
+        #[serde(flatten)]
+        pair: PairKey,
+        #[serde(flatten, with = "OnPair")]
+        on: PairKey,
     },
     DependencyRemoved {
-        workload: String,
-        environment: String,
-        on_workload: String,
-        on_environment: String,
+        #[serde(flatten)]
+        pair: PairKey,
+        #[serde(flatten, with = "OnPair")]
+        on: PairKey,
     },
     StatusChanged {
-        workload: String,
-        environment: String,
+        #[serde(flatten)]
+        pair: PairKey,
         status: Status,
         date: Option<Date>,
         note: Option<String>,
     },
     DispositionSet {
-        workload: String,
-        environment: String,
+        #[serde(flatten)]
+        pair: PairKey,
         disposition: precip_types::Disposition,
         source: DispositionSource,
         note: Option<String>,
@@ -129,8 +164,8 @@ pub enum PlanEvent {
     /// `alias` is really the workload `into`; resources move there on
     /// the next regroup.
     WorkloadMerged {
-        alias: String,
-        into: String,
+        alias: WorkloadName,
+        into: WorkloadName,
     },
 }
 
@@ -146,37 +181,11 @@ impl PlanEvent {
         }
     }
 
-    fn blackout(b: &Blackout, added: bool) -> Self {
-        let (workload, environment) = match &b.pair {
-            Some(p) => {
-                (Some(p.workload.to_string()), Some(p.environment.to_string()))
-            }
-            None => (None, None),
-        };
-        if added {
-            PlanEvent::BlackoutAdded {
-                name: b.name.clone(),
-                start: b.start,
-                end: b.end,
-                workload,
-                environment,
-            }
-        } else {
-            PlanEvent::BlackoutRemoved {
-                name: b.name.clone(),
-                start: b.start,
-                end: b.end,
-                workload,
-                environment,
-            }
-        }
-    }
-
     pub(crate) fn kind(&self) -> EventKind {
         match self {
             PlanEvent::RulesSet { .. } => EventKind::RulesSet,
-            PlanEvent::BlackoutAdded { .. } => EventKind::BlackoutAdded,
-            PlanEvent::BlackoutRemoved { .. } => EventKind::BlackoutRemoved,
+            PlanEvent::BlackoutAdded(_) => EventKind::BlackoutAdded,
+            PlanEvent::BlackoutRemoved(_) => EventKind::BlackoutRemoved,
             PlanEvent::PairRuleSet { .. } => EventKind::PairRuleSet,
             PlanEvent::PairPlanSet { .. } => EventKind::PairPlanSet,
             PlanEvent::WaveSet { .. } => EventKind::WaveSet,
@@ -193,11 +202,7 @@ impl PlanEvent {
     }
 
     /// The change in a sentence, for the history.
-    pub fn describe(&self) -> String {
-        let span = |w: &Option<String>, e: &Option<String>| match (w, e) {
-            (Some(w), Some(e)) => format!(" for {w} / {e}"),
-            _ => String::new(),
-        };
+    fn describe(&self) -> String {
         match self {
             PlanEvent::RulesSet {
                 per_day,
@@ -214,39 +219,27 @@ impl PlanEvent {
                     .unwrap_or_default(),
                 if *nonprod_before_prod { ", non-prod first" } else { "" }
             ),
-            PlanEvent::BlackoutAdded {
-                name,
-                start,
-                end,
-                workload,
-                environment,
-            } => {
+            PlanEvent::BlackoutAdded(b) => {
                 format!(
-                    "freeze {name} from {start} to {end}{}",
-                    span(workload, environment)
+                    "freeze {} from {} to {}{}",
+                    b.name,
+                    b.start,
+                    b.end,
+                    b.scope()
                 )
             }
-            PlanEvent::BlackoutRemoved {
-                name,
-                start,
-                end,
-                workload,
-                environment,
-            } => {
+            PlanEvent::BlackoutRemoved(b) => {
                 format!(
-                    "freeze {name} ({start} to {end}) removed{}",
-                    span(workload, environment)
+                    "freeze {} ({} to {}) removed{}",
+                    b.name,
+                    b.start,
+                    b.end,
+                    b.scope()
                 )
             }
-            PlanEvent::PairRuleSet {
-                workload,
-                environment,
-                weekdays,
-                earliest,
-                priority,
-            } => {
+            PlanEvent::PairRuleSet { pair, weekdays, earliest, priority } => {
                 format!(
-                    "{workload} / {environment}: runs on {}{}, priority {priority}",
+                    "{pair}: runs on {}{}, priority {priority}",
                     if weekdays.is_empty() {
                         "the allowed days"
                     } else {
@@ -257,15 +250,9 @@ impl PlanEvent {
                         .unwrap_or_default()
                 )
             }
-            PlanEvent::PairPlanSet {
-                workload,
-                environment,
-                wave,
-                duration_days,
-                weight,
-            } => {
+            PlanEvent::PairPlanSet { pair, wave, duration_days, weight } => {
                 format!(
-                    "{workload} / {environment}: wave {wave}, {duration_days} day(s), weight {weight}"
+                    "{pair}: wave {wave}, {duration_days} day(s), weight {weight}"
                 )
             }
             PlanEvent::WaveSet { number, name, target_end } => format!(
@@ -278,34 +265,14 @@ impl PlanEvent {
             PlanEvent::WaveRemoved { number } => {
                 format!("wave {number} removed, its pairs back in wave 1")
             }
-            PlanEvent::DependencyAdded {
-                workload,
-                environment,
-                on_workload,
-                on_environment,
-            } => {
-                format!(
-                    "{workload} / {environment} waits for {on_workload} / {on_environment}"
-                )
+            PlanEvent::DependencyAdded { pair, on } => {
+                format!("{pair} waits for {on}")
             }
-            PlanEvent::DependencyRemoved {
-                workload,
-                environment,
-                on_workload,
-                on_environment,
-            } => {
-                format!(
-                    "{workload} / {environment} no longer waits for {on_workload} / {on_environment}"
-                )
+            PlanEvent::DependencyRemoved { pair, on } => {
+                format!("{pair} no longer waits for {on}")
             }
-            PlanEvent::StatusChanged {
-                workload,
-                environment,
-                status,
-                date,
-                note,
-            } => format!(
-                "{workload} / {environment}: {}{}{}",
+            PlanEvent::StatusChanged { pair, status, date, note } => format!(
+                "{pair}: {}{}{}",
                 match status {
                     Status::Proposed => "back to proposed",
                     Status::Confirmed => "date agreed",
@@ -316,15 +283,9 @@ impl PlanEvent {
                 date.map(|d| format!(" ({d})")).unwrap_or_default(),
                 note.as_ref().map(|n| format!(", {n}")).unwrap_or_default()
             ),
-            PlanEvent::DispositionSet {
-                workload,
-                environment,
-                disposition,
-                source,
-                note,
-            } => {
+            PlanEvent::DispositionSet { pair, disposition, source, note } => {
                 format!(
-                    "{workload} / {environment}: {}{}{}",
+                    "{pair}: {}{}{}",
                     disposition.as_str(),
                     if *source == DispositionSource::Bulk {
                         " (default applied)"
@@ -358,10 +319,17 @@ impl PlanEvent {
 pub struct PlanEventRecord {
     pub id: i64,
     pub at: jiff::Timestamp,
-    pub event: PlanEvent,
+    pub(crate) event: PlanEvent,
     pub version_id: Option<i64>,
     /// Projected end of the schedule after this event.
     pub ends: Option<Date>,
+}
+
+impl PlanEventRecord {
+    /// The change in a sentence, for the history.
+    pub fn describe(&self) -> String {
+        self.event.describe()
+    }
 }
 
 /// A pair's current standing, with when it was confirmed or migrated.

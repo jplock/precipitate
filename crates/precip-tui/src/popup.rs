@@ -425,6 +425,7 @@ mod tests {
     use crate::editors::WeekdayTarget;
     use jiff::civil::Weekday;
     use precip_engine::schedule::Weekdays;
+    use precip_types::PairKey;
 
     fn history() -> HistoryView {
         HistoryView { events: Vec::new(), state: ListState::default() }
@@ -496,8 +497,7 @@ mod tests {
         state.select(Some(0));
         let mut m = ActionMenu {
             title: "t".into(),
-            workload: "w".into(),
-            environment: "e".into(),
+            pair: Some(PairKey::new("w", "e")),
             actions: vec![
                 Action::ShowResources,
                 Action::Regroup,
@@ -532,9 +532,7 @@ mod tests {
     #[test]
     fn number_keys_set_a_disposition() {
         let mut p = DispositionPicker {
-            workload: "w".into(),
-            environment: "e".into(),
-            mode: crate::PickerMode::Pair,
+            mode: crate::PickerMode::Pair(PairKey::new("w", "e")),
             state: ListState::default(),
         };
         assert_eq!(p.key(KeyCode::Char('4')), Outcome::Submit);

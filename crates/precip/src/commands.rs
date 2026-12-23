@@ -2,18 +2,18 @@
 
 use anyhow::Context;
 use camino::Utf8PathBuf;
-use precip_db::{DispositionSource, Store, Trigger, export};
+use precip_collect::Progress;
+use precip_db::export::{ScheduleExport, SizingExport, WorkloadsExport};
+use precip_db::{DispositionSource, Store, Trigger};
 use precip_engine::sizing::profiles::BuiltinProfile;
-use precip_tui::workspace::WorkspaceDir;
-use precip_types::{Disposition, PairKey, Provider};
+use precip_tui::WorkspaceDir;
+use precip_types::{Disposition, PairKey, Provider, WorkloadName};
 use serde::de::DeserializeOwned;
 
-use crate::cli::{Cli, ExportWhat, PairArgs, ScanArgs, SizingArgs};
+use crate::cli::{Cli, ExportWhat, ScanArgs, SizingArgs};
 use crate::schedule::today;
 use crate::{init_tracing, print_line};
-use precip_engine::sizing::{
-    Assumptions, Fit, Instance, Outcome, Sizing, WorkloadDemand,
-};
+use precip_engine::sizing::{Fit, Instance, Outcome, Sizing, WorkloadDemand};
 use precip_types::scan::TargetStatus;
 
 /// Where the command works: the workspaces directory and the database
@@ -77,7 +77,7 @@ fn fallback_workspaces_dir() -> Utf8PathBuf {
 /// One cloud estate to scan: how to sign in and what to select.
 #[derive(Clone)]
 pub(crate) enum Estate {
-    Aws { config: Box<aws_config::SdkConfig>, opts: precip_aws::Options },
+    Aws { credential: Box<precip_aws::Credential>, opts: precip_aws::Options },
     Azure { credential: precip_azure::Credential, opts: precip_azure::Options },
     Gcp { credential: precip_gcp::Credential, opts: precip_gcp::Options },
     Oci { credential: precip_oci::Credential, opts: precip_oci::Options },
@@ -107,15 +107,16 @@ impl Estate {
     ) -> anyhow::Result<Self> {
         Ok(match provider {
             Provider::Aws => Self::Aws {
-                config: Box::new(
-                    precip_aws::load_config(args.aws_profile.as_deref()).await,
+                credential: Box::new(
+                    precip_aws::Credential::load(args.aws_profile.as_deref())
+                        .await,
                 ),
                 opts: selection(saved, "AWS", || args.aws_options())?,
             },
             Provider::Azure => {
                 let opts = selection(saved, "Azure", || args.azure_options())?;
                 Self::Azure {
-                    credential: precip_azure::load_credential(
+                    credential: precip_azure::Credential::load(
                         opts.tenant.as_deref(),
                         opts.cloud,
                     )
@@ -124,12 +125,12 @@ impl Estate {
                 }
             }
             Provider::Gcp => Self::Gcp {
-                credential: precip_gcp::load_credential()
+                credential: precip_gcp::Credential::load()
                     .context("loading Google Cloud credentials")?,
                 opts: selection(saved, "Google Cloud", || args.gcp_options())?,
             },
             Provider::Oci => Self::Oci {
-                credential: precip_oci::load_credential(
+                credential: precip_oci::Credential::load(
                     args.oci_profile.as_deref(),
                 )
                 .context("loading OCI credentials")?,
@@ -158,20 +159,20 @@ impl Estate {
 
     async fn scan(
         &self,
-        progress: Option<precip_collect::ProgressSender>,
+        progress: &Progress,
     ) -> anyhow::Result<precip_types::Scan> {
         Ok(match self {
-            Self::Aws { config, opts } => {
-                precip_aws::scan_estate(config, opts, progress).await?
+            Self::Aws { credential, opts } => {
+                credential.scan(opts, progress).await?
             }
             Self::Azure { credential, opts } => {
-                precip_azure::scan_estate(credential, opts, progress).await?
+                credential.scan(opts, progress).await?
             }
             Self::Gcp { credential, opts } => {
-                precip_gcp::scan_estate(credential, opts, progress).await?
+                credential.scan(opts, progress).await?
             }
             Self::Oci { credential, opts } => {
-                precip_oci::scan_estate(credential, opts, progress).await?
+                credential.scan(opts, progress).await?
             }
         })
     }
@@ -206,13 +207,13 @@ impl Estate {
 pub(crate) async fn scan_and_store(
     estate: Estate,
     store: precip_db::Store,
-    progress: Option<precip_collect::ProgressSender>,
+    progress: Progress,
 ) -> anyhow::Result<precip_db::ScanStats> {
     store
         .save_scan_options(estate.provider(), &estate.options_json()?)
         .await
         .context("saving the scan selection")?;
-    let scan = estate.scan(progress).await.context("scanning estate")?;
+    let scan = estate.scan(&progress).await.context("scanning estate")?;
     let (stats, grouped) = store
         .store_scan(&scan, &precip_types::GroupingConfig::default())
         .await
@@ -251,8 +252,8 @@ pub(crate) async fn scan_and_store(
         .context("verifying migrated pairs")?
     {
         tracing::warn!(
-            workload = %f.workload,
-            environment = %f.environment,
+            workload = %f.pair.workload,
+            environment = %f.pair.environment,
             remaining = f.remaining,
             "marked migrated but compute is still in the cloud"
         );
@@ -359,7 +360,7 @@ pub(crate) async fn scan(env: &Env, args: &ScanArgs) -> anyhow::Result<()> {
             tracing::info!(%provider, "using the workspace's saved scan selection");
         }
         let estate = Estate::load(provider, args, saved.as_deref()).await?;
-        scan_and_store(estate, store.clone(), None).await?;
+        scan_and_store(estate, store.clone(), Progress::default()).await?;
     }
     Ok(())
 }
@@ -380,7 +381,7 @@ pub(crate) async fn tui(env: Env, args: &ScanArgs) -> anyhow::Result<()> {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         let estate = estate.clone();
         let done = tokio::spawn(async move {
-            scan_and_store(estate, store, Some(tx))
+            scan_and_store(estate, store, Progress::to(tx))
                 .await
                 .map_err(|e| format!("{e:#}"))
         });
@@ -417,13 +418,13 @@ pub(crate) async fn group(env: &Env) -> anyhow::Result<()> {
             .iter()
             .map(|id| match names.get(id) {
                 Some(n) => format!("{n} ({id})"),
-                None => id.clone(),
+                None => id.to_string(),
             })
             .collect();
         out!(
             "{:<32} {:<10} {:<11} {:>5}  {}  {}",
-            row.workload,
-            row.environment,
+            row.pair.workload,
+            row.pair.environment,
             row.disposition,
             row.resources,
             accounts.join(","),
@@ -435,20 +436,20 @@ pub(crate) async fn group(env: &Env) -> anyhow::Result<()> {
 
 pub(crate) async fn merge(
     env: &Env,
-    alias: &str,
-    into: &str,
+    alias: &WorkloadName,
+    into: &WorkloadName,
 ) -> anyhow::Result<()> {
     init_tracing();
     let store = env.store("merge").await?;
-    store.merge_workload(&alias, &into).await.context("merging")?;
+    store.merge_workload(alias, into).await.context("merging")?;
     if let Some(latest) = store.list_scans().await?.into_iter().next() {
         let stats = store
             .group_scan(&latest.id, &precip_types::GroupingConfig::default())
             .await
             .context("regrouping")?;
         tracing::info!(
-            alias,
-            into,
+            alias = alias.as_str(),
+            into = into.as_str(),
             workloads = stats.workloads,
             "merged and regrouped"
         );
@@ -458,24 +459,16 @@ pub(crate) async fn merge(
 
 pub(crate) async fn disposition(
     env: &Env,
-    pair: &PairArgs,
+    pair: &PairKey,
     disposition: Disposition,
     note: Option<&str>,
 ) -> anyhow::Result<()> {
     let store = env.store("disposition").await?;
     store
-        .set_disposition_with(
-            &pair.workload,
-            &pair.environment,
-            disposition,
-            DispositionSource::User,
-            note,
-        )
+        .set_disposition_with(pair, disposition, DispositionSource::User, note)
         .await
         .context("setting disposition")?;
-    for c in
-        store.disposition_history(&pair.workload, &pair.environment).await?
-    {
+    for c in store.disposition_history(pair).await? {
         print_change(&c);
     }
     Ok(())
@@ -566,8 +559,8 @@ pub(crate) async fn workloads(env: &Env) -> anyhow::Result<()> {
     for w in store.workload_summary(&latest.id).await? {
         out!(
             "{:<28} {:<10} {:<11} {:>9}  {:<30} {}",
-            w.workload,
-            w.environment,
+            w.pair.workload,
+            w.pair.environment,
             w.disposition,
             w.resources,
             w.accounts.join(","),
@@ -577,16 +570,13 @@ pub(crate) async fn workloads(env: &Env) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn members(env: &Env, pair: &PairArgs) -> anyhow::Result<()> {
+pub(crate) async fn members(env: &Env, pair: &PairKey) -> anyhow::Result<()> {
     let store = env.store("members").await?;
     let latest = latest_scan(&store).await?;
-    for m in store
-        .pair_members(&latest.id, &pair.workload, &pair.environment)
-        .await?
-    {
+    for m in store.pair_members(&latest.id, pair).await? {
         out!(
             "{:<20} {:<36} {:<14} {:<14} {:<14} {}",
-            m.service.as_deref().unwrap_or(&m.kind),
+            m.service.as_deref().unwrap_or(m.kind.as_str()),
             m.name,
             m.account_id,
             m.region,
@@ -597,37 +587,12 @@ pub(crate) async fn members(env: &Env, pair: &PairArgs) -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) async fn history(env: &Env, pair: &PairArgs) -> anyhow::Result<()> {
+pub(crate) async fn history(env: &Env, pair: &PairKey) -> anyhow::Result<()> {
     let store = env.store("history").await?;
-    for c in
-        store.disposition_history(&pair.workload, &pair.environment).await?
-    {
+    for c in store.disposition_history(pair).await? {
         print_change(&c);
     }
     Ok(())
-}
-
-/// The sizing assumptions, refused when they could not describe a rack
-/// that can be bought.
-fn checked_assumptions(
-    sizing: &SizingArgs,
-    profile: &precip_types::Profile,
-) -> anyhow::Result<Assumptions> {
-    anyhow::ensure!(
-        sizing.growth.is_finite() && sizing.growth > 0.0,
-        "--growth must be more than 0"
-    );
-    anyhow::ensure!(
-        sizing.threshold > 0.0 && sizing.threshold <= 1.0,
-        "--threshold must be more than 0 and at most 1"
-    );
-    anyhow::ensure!(
-        sizing.headroom < profile.sleds_per_rack,
-        "--headroom must be less than the {} sleds in a {} rack",
-        profile.sleds_per_rack,
-        profile.name
-    );
-    Ok(sizing.assumptions())
 }
 
 pub(crate) async fn size(env: &Env, sizing: &SizingArgs) -> anyhow::Result<()> {
@@ -635,7 +600,7 @@ pub(crate) async fn size(env: &Env, sizing: &SizingArgs) -> anyhow::Result<()> {
     let store = env.store("size").await?;
     let latest = latest_scan(&store).await?;
     let profile = choose_profile(&store, sizing.profile.clone()).await?;
-    let assumptions = checked_assumptions(sizing, &profile)?;
+    let assumptions = sizing.assumptions(&profile)?;
     let inputs = store.sizing_inputs(&latest.id, &profile).await?;
     let instances = &inputs.instances;
     let engine_inputs: Vec<Instance> =
@@ -835,7 +800,7 @@ pub(crate) async fn export(
     what: ExportWhat,
     out: Option<Utf8PathBuf>,
     format: Option<String>,
-    pair: Option<(String, String)>,
+    pair: Option<PairKey>,
     sizing: &SizingArgs,
 ) -> anyhow::Result<()> {
     // Warnings go to stderr so they never mix into an export
@@ -856,64 +821,55 @@ pub(crate) async fn export(
     };
     let latest = latest_scan(&store).await?;
     let text = match (what, format.as_str()) {
-        (ExportWhat::Workloads, "csv") => {
-            export::workloads_csv(&store.workload_summary(&latest.id).await?)
-        }
-        (ExportWhat::Workloads, "json") => {
-            export::workloads_json(&store.workload_summary(&latest.id).await?)?
+        (ExportWhat::Workloads, "csv" | "json") => {
+            let rows = store.workload_summary(&latest.id).await?;
+            let export = WorkloadsExport(&rows);
+            if format == "csv" { export.csv() } else { export.json()? }
         }
         (ExportWhat::Sizing, "csv" | "json") => {
             let profile =
                 choose_profile(&store, sizing.profile.clone()).await?;
-            let assumptions = checked_assumptions(sizing, &profile)?;
+            let assumptions = sizing.assumptions(&profile)?;
             let inputs = store.sizing_inputs(&latest.id, &profile).await?;
             let engine_inputs: Vec<Instance> =
                 inputs.instances.iter().map(Into::into).collect();
             let result = Sizing::new(&profile, &engine_inputs, &assumptions);
-            if format == "csv" {
-                export::sizing_csv(&inputs.instances, &result)
-            } else {
-                let demand =
-                    WorkloadDemand::by_pair(&inputs.instances, &result);
-                export::sizing_json(
-                    &profile,
-                    &assumptions,
-                    &result,
-                    &demand,
-                    &inputs,
-                )?
-            }
+            let export = SizingExport {
+                profile: &profile,
+                assumptions: &assumptions,
+                result: &result,
+                inputs: &inputs,
+            };
+            if format == "csv" { export.csv() } else { export.json()? }
         }
         (ExportWhat::Schedule, "csv" | "json" | "ics") => {
             let (_, schedule) =
                 store.compute_schedule(today(), Trigger::Export).await?;
+            let export = ScheduleExport(&schedule);
             match format.as_str() {
-                "csv" => export::schedule_csv(&schedule),
-                "json" => export::schedule_json(&schedule)?,
-                _ => export::schedule_ics(
-                    &schedule,
+                "csv" => export.csv(),
+                "json" => export.json()?,
+                _ => export.ics(
                     env.workspace.as_deref().unwrap_or("precip"),
                     jiff::Timestamp::now(),
                 ),
             }
         }
         (ExportWhat::Terraform, "tf") => {
-            let Some((workload, environment)) = pair else {
+            let Some(pair) = pair else {
                 anyhow::bail!(
                     "terraform needs --workload <name> --environment <name>"
                 );
             };
-            let key = PairKey::new(workload.as_str(), environment.as_str());
             let summary = store.workload_summary(&latest.id).await?;
-            if !summary.iter().any(|r| {
-                r.workload == key.workload.as_str()
-                    && r.environment == key.environment.as_str()
-            }) {
+            if !summary.iter().any(|r| r.pair == pair) {
                 anyhow::bail!(
-                    "no pair {workload} {environment} in the latest scan; see `precip workloads`"
+                    "no pair {} {} in the latest scan; see `precip workloads`",
+                    pair.workload,
+                    pair.environment
                 );
             }
-            store.pair_terraform(&latest.id, &key).await?
+            store.pair_terraform(&latest.id, &pair).await?
         }
         (_, other) => {
             anyhow::bail!("{other} is not a format this export knows")

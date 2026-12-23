@@ -1,8 +1,7 @@
 //! Reading the plan and computing schedule versions from it.
 
 use super::{
-    MigrationEvent, PairStatus, PlanEvent, ScheduleVersion, pair_of,
-    pair_weekdays,
+    MigrationEvent, PairStatus, PlanEvent, ScheduleVersion, pair_weekdays,
 };
 use crate::kinds::Trigger;
 use crate::query::{Bound, RowExt};
@@ -48,8 +47,8 @@ impl Store {
         .await?;
         rows.into_iter()
             .map(|r| {
-                let w: Option<String> = r.get("workload");
-                let e: Option<String> = r.get("environment");
+                let w: Option<String> = r.try_get("workload")?;
+                let e: Option<String> = r.try_get("environment")?;
                 Ok(Blackout {
                     name: r.get("name"),
                     start: r.parsed::<Date>("start_date")?,
@@ -109,17 +108,15 @@ impl Store {
 
     pub(crate) async fn pair_status(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
     ) -> Result<PairStatus, DbError> {
         let mut conn = self.pool.acquire().await?;
-        Self::pair_status_in(&mut conn, workload, environment).await
+        Self::pair_status_in(&mut conn, pair).await
     }
 
     pub(crate) async fn pair_status_in(
         conn: &mut SqliteConnection,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
     ) -> Result<PairStatus, DbError> {
         let row = (Query::select()
             .columns([
@@ -128,9 +125,12 @@ impl Store {
                 MigrationStatus::MigratedDate,
             ])
             .from(MigrationStatus::Table)
-            .and_where(Expr::col(MigrationStatus::Workload).eq(workload))
             .and_where(
-                Expr::col(MigrationStatus::Environment).eq(environment),
+                Expr::col(MigrationStatus::Workload).eq(pair.workload.as_str()),
+            )
+            .and_where(
+                Expr::col(MigrationStatus::Environment)
+                    .eq(pair.environment.as_str()),
             ))
         .bound()
         .fetch_optional(&mut *conn)
@@ -155,20 +155,14 @@ impl Store {
         .fetch_all(&mut *conn)
         .await?
         .iter()
-        .map(|r| {
-            Ok((
-                pair_of(r, "workload", "environment")?,
-                PairStatus::from_row(r)?,
-            ))
-        })
+        .map(|r| Ok((r.pair()?, PairStatus::from_row(r)?)))
         .collect()
     }
 
     #[cfg(test)]
     pub(crate) async fn migration_events(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
     ) -> Result<Vec<MigrationEvent>, DbError> {
         let rows = (Query::select()
             .columns([
@@ -178,8 +172,13 @@ impl Store {
                 MigrationEvents::Note,
             ])
             .from(MigrationEvents::Table)
-            .and_where(Expr::col(MigrationEvents::Workload).eq(workload))
-            .and_where(Expr::col(MigrationEvents::Environment).eq(environment))
+            .and_where(
+                Expr::col(MigrationEvents::Workload).eq(pair.workload.as_str()),
+            )
+            .and_where(
+                Expr::col(MigrationEvents::Environment)
+                    .eq(pair.environment.as_str()),
+            )
             .order_by(MigrationEvents::Id, Order::Asc))
         .bound()
         .fetch_all(&self.pool)
@@ -207,12 +206,9 @@ impl Store {
         .await?;
         let mut out: BTreeMap<PairKey, Vec<MigrationEvent>> = BTreeMap::new();
         for r in rows {
-            out.entry(PairKey::new(
-                r.try_get::<String, _>("workload")?,
-                r.try_get::<String, _>("environment")?,
-            ))
-            .or_default()
-            .push(MigrationEvent::from_row(&r)?);
+            out.entry(r.pair()?)
+                .or_default()
+                .push(MigrationEvent::from_row(&r)?);
         }
         Ok(out)
     }
@@ -220,22 +216,19 @@ impl Store {
     /// The pairs this one waits for that have not migrated yet.
     pub async fn unfinished_dependencies(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
     ) -> Result<Vec<PairKey>, DbError> {
         let mut conn = self.pool.acquire().await?;
-        Self::unfinished_dependencies_in(&mut conn, workload, environment).await
+        Self::unfinished_dependencies_in(&mut conn, pair).await
     }
 
     pub(crate) async fn unfinished_dependencies_in(
         conn: &mut SqliteConnection,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
     ) -> Result<Vec<PairKey>, DbError> {
         let pairs = Self::schedule_inputs_in(conn).await?;
         let rules = Self::global_rules_in(conn).await?;
-        let Some(me) = pairs.iter().find(|p| p.key.is(workload, environment))
-        else {
+        let Some(me) = pairs.iter().find(|p| p.key == *pair) else {
             return Ok(Vec::new());
         };
         let plan = Plan { pairs: &pairs, rules: &rules, blackouts: &[] };
@@ -269,7 +262,7 @@ impl Store {
         .fetch_all(&mut *conn)
         .await?
         .into_iter()
-        .map(|r| Ok((pair_of(&r, "workload", "environment")?, r)))
+        .map(|r| Ok((r.pair()?, r)))
         .collect::<Result<_, DbError>>()?;
         let mut deps: HashMap<PairKey, Vec<PairKey>> = HashMap::new();
         for r in (Query::select()
@@ -290,9 +283,10 @@ impl Store {
         .fetch_all(&mut *conn)
         .await?
         {
-            deps.entry(pair_of(&r, "workload", "environment")?)
-                .or_default()
-                .push(pair_of(&r, "on_workload", "on_environment")?);
+            deps.entry(r.pair()?).or_default().push(PairKey {
+                workload: r.parsed("on_workload")?,
+                environment: r.parsed("on_environment")?,
+            });
         }
         let mut statuses = Self::pair_statuses_in(conn).await?;
 
@@ -360,17 +354,11 @@ impl Store {
         // A confirmed date that passed is itself a change to the plan,
         // recorded like any other, without computing again.
         for pair in &schedule.expired {
-            let prior = Self::pair_status_in(
-                conn,
-                pair.workload.as_str(),
-                pair.environment.as_str(),
-            )
-            .await?;
+            let prior = Self::pair_status_in(conn, pair).await?;
             Self::record(
                 conn,
                 &PlanEvent::StatusChanged {
-                    workload: pair.workload.to_string(),
-                    environment: pair.environment.to_string(),
+                    pair: pair.clone(),
                     status: Status::Missed,
                     date: prior.confirmed_date,
                     note: Some(

@@ -19,10 +19,9 @@ mod schema;
 mod workloads;
 
 pub use kinds::{DispositionSource, Trigger};
-pub use scans::{Overview, ScanDiff, ScanStats, ScanSummary};
+pub use scans::{Overview, ScanStats, ScanSummary};
 pub use schedule::{
-    Metrics, PlanEvent, PlanEventRecord, RESCHEDULE_REASONS, Verification,
-    WaveMetrics,
+    Metrics, PlanEventRecord, RESCHEDULE_REASONS, Verification, WaveMetrics,
 };
 pub use workloads::{
     DispositionChange, GroupStats, MemberDetail, WorkloadSummary,

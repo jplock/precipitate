@@ -1,8 +1,8 @@
 //! A scan is one read-only pass over a set of cloud accounts and regions.
 
+use crate::arn_map::{ArnMap, HasArn};
 use crate::body::Body;
-use crate::{AccountId, Arn, Region};
-use iddqd::{IdOrdItem, IdOrdMap, id_upcast};
+use crate::{AccountId, Arn, Region, ScanId};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,7 +21,7 @@ pub enum Provider {
 /// never overwritten.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Scan {
-    pub id: String,
+    pub id: ScanId,
     pub provider: Provider,
     pub started: Timestamp,
     pub finished: Option<Timestamp>,
@@ -32,6 +32,36 @@ pub struct Scan {
     pub targets: Vec<ScanTarget>,
     pub resources: Vec<Resource>,
     pub relationships: Vec<Relationship>,
+}
+
+impl Scan {
+    /// A scan starting now under a fresh id, with nothing read yet.
+    pub fn start(provider: Provider, caller: impl Into<String>) -> Self {
+        Self {
+            id: ScanId::generate(),
+            provider,
+            started: Timestamp::now(),
+            finished: None,
+            caller: caller.into(),
+            targets: Vec::new(),
+            resources: Vec::new(),
+            relationships: Vec::new(),
+        }
+    }
+
+    /// Mark the scan as done now.
+    pub fn finish(mut self) -> Self {
+        self.finished = Some(Timestamp::now());
+        self
+    }
+
+    /// How many targets could not be read at all.
+    pub fn failed_targets(&self) -> usize {
+        self.targets
+            .iter()
+            .filter(|t| matches!(t.status, TargetStatus::Failed(_)))
+            .count()
+    }
 }
 
 /// One account and region pair the scan attempted.
@@ -192,38 +222,17 @@ impl Resource {
     }
 }
 
-impl IdOrdItem for Resource {
-    type Key<'a> = &'a str;
+impl HasArn for Resource {
+    const WHAT: &'static str = "resource";
 
-    fn key(&self) -> Self::Key<'_> {
-        self.arn.as_str()
+    fn arn(&self) -> &Arn {
+        &self.arn
     }
-
-    id_upcast!();
 }
 
 /// Resources keyed by ARN, in ARN order. An ARN is present once, so
 /// nothing that walks the map can count a resource twice.
-pub type ResourceMap = IdOrdMap<Resource>;
-
-/// The same ARN was given twice where each may appear once.
-#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("{what} {arn} appears more than once")]
-pub struct DuplicateArn {
-    /// What the ARN names: a resource, or a placement.
-    pub what: &'static str,
-    pub arn: Arn,
-}
-
-/// Key `resources` by ARN, refusing an ARN that appears twice.
-pub fn resource_map(
-    resources: impl IntoIterator<Item = Resource>,
-) -> Result<ResourceMap, DuplicateArn> {
-    ResourceMap::from_iter_unique(resources).map_err(|e| DuplicateArn {
-        what: "resource",
-        arn: e.new_item().arn.clone(),
-    })
-}
+pub type ResourceMap = ArnMap<Resource>;
 
 crate::named_enum! {
 pub enum Edge {
@@ -270,10 +279,10 @@ mod tests {
     #[test]
     fn an_arn_appears_once_in_a_resource_map() {
         let r = resource(Body::Network(body::Network::default()));
-        let map = resource_map([r.clone()]).expect("one resource");
+        let map = ResourceMap::unique([r.clone()]).expect("one resource");
         assert_eq!(map.get("arn:x"), Some(&r));
         assert_eq!(
-            resource_map([r.clone(), r]).unwrap_err().to_string(),
+            ResourceMap::unique([r.clone(), r]).unwrap_err().to_string(),
             "resource arn:x appears more than once"
         );
     }

@@ -8,21 +8,20 @@ use crate::schema::{
     WorkloadEnvironments, WorkloadMembers, WorkloadOverrides, Workloads,
 };
 use crate::{DbError, Store};
-use precip_engine::sizing::inputs::{self, SizingInputs};
+use precip_engine::sizing::inputs::SizingInputs;
 use precip_engine::{group, terraform};
 use precip_types::{
-    Arn, Disposition, GroupingConfig, MemberMap, PairKey, WorkloadMember,
-    WorkloadName, member_map,
+    AccountId, Arn, Disposition, GroupingConfig, GroupingSignal, MemberMap,
+    PairKey, Region, ResourceKind, ScanId, WorkloadFolds, WorkloadMember,
+    WorkloadName,
 };
 use sea_query::{
     Expr, ExprTrait, Func, IntoColumnRef, OnConflict, Order, Query,
 };
 use sqlx::Row;
 use sqlx::sqlite::SqliteConnection;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-/// The settings key holding the disposition new pairs get.
-/// The history source of a disposition a pair got when first seen.
 /// What grouping produced for one scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupStats {
@@ -47,34 +46,45 @@ pub struct DispositionChange {
 /// One resource placed in a workload and environment pair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberDetail {
-    pub arn: String,
-    pub kind: String,
+    pub arn: Arn,
+    pub kind: ResourceKind,
     /// For managed services, the provider's product: lambda, dynamodb,
     /// rds, ...
     pub service: Option<String>,
     pub name: String,
-    pub account_id: String,
-    pub region: String,
-    pub signal: String,
+    pub account_id: AccountId,
+    pub region: Region,
+    pub signal: GroupingSignal,
 }
 
 /// Resource count per workload and environment for one scan.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct WorkloadSummary {
-    pub workload: String,
-    pub environment: String,
+    #[serde(flatten)]
+    pub pair: PairKey,
     pub disposition: Disposition,
     pub resources: i64,
     /// Distinct account ids the pair's resources live in, sorted.
-    pub accounts: Vec<String>,
+    pub accounts: Vec<AccountId>,
     /// Distinct regions the pair's resources live in, sorted.
-    pub regions: Vec<String>,
+    pub regions: Vec<Region>,
 }
 
 /// Every value of a column in the group, comma separated. Duplicates
 /// are kept; callers that need distinct values remove them.
 pub(crate) fn group_concat(col: impl IntoColumnRef) -> Expr {
     Func::cust(sea_query::Alias::new("GROUP_CONCAT")).arg(Expr::col(col)).into()
+}
+
+/// The distinct values of a [`group_concat`] column, sorted.
+fn distinct<T: Ord + for<'a> From<&'a str>>(joined: Option<String>) -> Vec<T> {
+    let values: BTreeSet<T> = joined
+        .iter()
+        .flat_map(|v| v.split(','))
+        .filter(|v| !v.is_empty())
+        .map(T::from)
+        .collect();
+    values.into_iter().collect()
 }
 
 impl Store {
@@ -84,7 +94,7 @@ impl Store {
         Self::default_disposition_in(&mut conn).await
     }
 
-    pub async fn default_disposition_in(
+    pub(crate) async fn default_disposition_in(
         conn: &mut SqliteConnection,
     ) -> Result<Disposition, DbError> {
         let row = (Query::select()
@@ -131,12 +141,9 @@ impl Store {
             .fetch_all(&mut *conn)
             .await?;
             for row in rows {
-                let w: String = row.try_get("workload")?;
-                let e: String = row.try_get("environment")?;
                 Self::project_disposition(
                     conn,
-                    &w,
-                    &e,
+                    &row.pair()?,
                     disposition,
                     DispositionSource::Bulk,
                     None,
@@ -153,7 +160,7 @@ impl Store {
     /// Pairs seen for the first time get the default disposition.
     pub async fn group_scan(
         &self,
-        scan_id: &str,
+        scan_id: &ScanId,
         cfg: &GroupingConfig,
     ) -> Result<GroupStats, DbError> {
         let mut tx = self.pool.begin().await?;
@@ -166,33 +173,31 @@ impl Store {
     /// transaction has written and commits with it.
     pub(crate) async fn group_scan_in(
         tx: &mut SqliteConnection,
-        scan_id: &str,
+        scan_id: &ScanId,
         cfg: &GroupingConfig,
     ) -> Result<GroupStats, DbError> {
         let seq = Self::seq_of_in(tx, scan_id).await?;
         let resources = Self::live_resources_in(tx, seq).await?;
         let relationships = Self::live_relationships_in(tx, seq).await?;
         let overrides = Self::overrides_in(tx).await?;
-        let aliases = Self::aliases_in(tx).await?;
-        let members = group::group(
-            &group::Input {
-                resources: &resources,
-                relationships: &relationships,
-                overrides: &overrides,
-                aliases: &aliases,
-            },
-            cfg,
-        )?;
+        let folds = Self::folds_in(tx).await?;
+        let members = group::Input {
+            resources: &resources,
+            relationships: &relationships,
+            overrides: &overrides,
+            folds: &folds,
+        }
+        .group(cfg)?;
 
         let default = Self::default_disposition_in(tx).await?.as_str();
-        (Query::delete()
-            .from_table(WorkloadMembers::Table)
-            .and_where(Expr::col(WorkloadMembers::ScanId).eq(scan_id)))
+        (Query::delete().from_table(WorkloadMembers::Table).and_where(
+            Expr::col(WorkloadMembers::ScanId).eq(scan_id.as_str()),
+        ))
         .bound()
         .execute(&mut *tx)
         .await?;
 
-        let mut pairs = std::collections::BTreeSet::new();
+        let mut pairs = BTreeSet::new();
         for m in &members {
             pairs.insert(m.pair.clone());
             (Query::insert()
@@ -205,7 +210,7 @@ impl Store {
                     WorkloadMembers::Signal,
                 ])
                 .values_panic([
-                    scan_id.into(),
+                    scan_id.as_str().into(),
                     m.arn.as_str().into(),
                     m.pair.workload.as_str().into(),
                     m.pair.environment.as_str().into(),
@@ -274,13 +279,10 @@ impl Store {
         }
         let unassigned = members
             .iter()
-            .filter(|m| m.signal == precip_types::GroupingSignal::Unassigned)
+            .filter(|m| m.signal == GroupingSignal::Unassigned)
             .count();
-        let workloads = pairs
-            .iter()
-            .map(|p| &p.workload)
-            .collect::<std::collections::BTreeSet<_>>()
-            .len();
+        let workloads =
+            pairs.iter().map(|p| &p.workload).collect::<BTreeSet<_>>().len();
         Ok(GroupStats {
             resources: members.len(),
             unassigned,
@@ -290,16 +292,14 @@ impl Store {
     }
 
     /// Workload names that map onto another workload.
-    pub async fn aliases(
-        &self,
-    ) -> Result<BTreeMap<WorkloadName, WorkloadName>, DbError> {
+    pub async fn folds(&self) -> Result<WorkloadFolds, DbError> {
         let mut conn = self.pool.acquire().await?;
-        Self::aliases_in(&mut conn).await
+        Self::folds_in(&mut conn).await
     }
 
-    pub async fn aliases_in(
+    pub(crate) async fn folds_in(
         conn: &mut SqliteConnection,
-    ) -> Result<BTreeMap<WorkloadName, WorkloadName>, DbError> {
+    ) -> Result<WorkloadFolds, DbError> {
         let rows = (Query::select()
             .columns([WorkloadAliases::Alias, WorkloadAliases::Workload])
             .from(WorkloadAliases::Table))
@@ -307,12 +307,7 @@ impl Store {
         .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
-            .map(|row| {
-                Ok((
-                    WorkloadName::from(row.try_get::<String, _>("alias")?),
-                    WorkloadName::from(row.try_get::<String, _>("workload")?),
-                ))
-            })
+            .map(|row| Ok((row.parsed("alias")?, row.parsed("workload")?)))
             .collect()
     }
 
@@ -320,13 +315,13 @@ impl Store {
     /// on the next grouping.
     pub(crate) async fn project_merge(
         conn: &mut SqliteConnection,
-        alias: &str,
-        workload: &str,
+        alias: &WorkloadName,
+        workload: &WorkloadName,
     ) -> Result<(), DbError> {
         (Query::insert()
             .into_table(WorkloadAliases::Table)
             .columns([WorkloadAliases::Alias, WorkloadAliases::Workload])
-            .values_panic([alias.into(), workload.into()])
+            .values_panic([alias.as_str().into(), workload.as_str().into()])
             .on_conflict(
                 OnConflict::column(WorkloadAliases::Alias)
                     .update_column(WorkloadAliases::Workload)
@@ -339,7 +334,10 @@ impl Store {
     }
 
     /// Every placed resource of a scan, each once.
-    pub async fn members(&self, scan_id: &str) -> Result<MemberMap, DbError> {
+    pub async fn members(
+        &self,
+        scan_id: &ScanId,
+    ) -> Result<MemberMap, DbError> {
         let rows = (Query::select()
             .columns([
                 WorkloadMembers::Arn,
@@ -348,41 +346,40 @@ impl Store {
                 WorkloadMembers::Signal,
             ])
             .from(WorkloadMembers::Table)
-            .and_where(Expr::col(WorkloadMembers::ScanId).eq(scan_id)))
+            .and_where(
+                Expr::col(WorkloadMembers::ScanId).eq(scan_id.as_str()),
+            ))
         .bound()
         .fetch_all(&self.pool)
         .await?;
         let members = rows
             .into_iter()
             .map(|row| {
-                let signal: String = row.try_get("signal")?;
                 Ok(WorkloadMember {
                     arn: row.parsed("arn")?,
-                    pair: PairKey::new(
-                        row.try_get::<String, _>("workload")?,
-                        row.try_get::<String, _>("environment")?,
-                    ),
-                    signal: signal.parse()?,
+                    pair: row.pair()?,
+                    signal: row.parsed("signal")?,
                 })
             })
             .collect::<Result<Vec<_>, DbError>>()?;
-        Ok(member_map(members)?)
+        Ok(MemberMap::unique(members)?)
     }
 
-    /// Set the disposition of one workload and environment pair. Every
-    /// resource in the pair takes this disposition.
     /// What a pair is set to now, if the pair exists.
     pub(crate) async fn disposition_of(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
     ) -> Result<Option<Disposition>, DbError> {
         let row = (Query::select()
             .column(WorkloadEnvironments::Disposition)
             .from(WorkloadEnvironments::Table)
-            .and_where(Expr::col(WorkloadEnvironments::Workload).eq(workload))
             .and_where(
-                Expr::col(WorkloadEnvironments::Environment).eq(environment),
+                Expr::col(WorkloadEnvironments::Workload)
+                    .eq(pair.workload.as_str()),
+            )
+            .and_where(
+                Expr::col(WorkloadEnvironments::Environment)
+                    .eq(pair.environment.as_str()),
             ))
         .bound()
         .fetch_optional(&self.pool)
@@ -394,8 +391,7 @@ impl Store {
     /// A change to the value it already has is not recorded.
     pub(crate) async fn project_disposition(
         conn: &mut SqliteConnection,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         disposition: Disposition,
         source: DispositionSource,
         note: Option<&str>,
@@ -404,9 +400,13 @@ impl Store {
         let previous: Option<String> = Query::select()
             .column(WorkloadEnvironments::Disposition)
             .from(WorkloadEnvironments::Table)
-            .and_where(Expr::col(WorkloadEnvironments::Workload).eq(workload))
             .and_where(
-                Expr::col(WorkloadEnvironments::Environment).eq(environment),
+                Expr::col(WorkloadEnvironments::Workload)
+                    .eq(pair.workload.as_str()),
+            )
+            .and_where(
+                Expr::col(WorkloadEnvironments::Environment)
+                    .eq(pair.environment.as_str()),
             )
             .bound()
             .fetch_optional(&mut *conn)
@@ -420,9 +420,13 @@ impl Store {
         (Query::update()
             .table(WorkloadEnvironments::Table)
             .value(WorkloadEnvironments::Disposition, name)
-            .and_where(Expr::col(WorkloadEnvironments::Workload).eq(workload))
             .and_where(
-                Expr::col(WorkloadEnvironments::Environment).eq(environment),
+                Expr::col(WorkloadEnvironments::Workload)
+                    .eq(pair.workload.as_str()),
+            )
+            .and_where(
+                Expr::col(WorkloadEnvironments::Environment)
+                    .eq(pair.environment.as_str()),
             ))
         .bound()
         .execute(&mut *conn)
@@ -439,8 +443,8 @@ impl Store {
                 DispositionHistory::Note,
             ])
             .values_panic([
-                workload.into(),
-                environment.into(),
+                pair.workload.as_str().into(),
+                pair.environment.as_str().into(),
                 name.into(),
                 previous.into(),
                 at.to_string().into(),
@@ -456,8 +460,7 @@ impl Store {
     /// A pair's disposition changes, oldest first.
     pub async fn disposition_history(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
     ) -> Result<Vec<DispositionChange>, DbError> {
         let rows = (Query::select()
             .columns([
@@ -468,9 +471,13 @@ impl Store {
                 DispositionHistory::Note,
             ])
             .from(DispositionHistory::Table)
-            .and_where(Expr::col(DispositionHistory::Workload).eq(workload))
             .and_where(
-                Expr::col(DispositionHistory::Environment).eq(environment),
+                Expr::col(DispositionHistory::Workload)
+                    .eq(pair.workload.as_str()),
+            )
+            .and_where(
+                Expr::col(DispositionHistory::Environment)
+                    .eq(pair.environment.as_str()),
             )
             .order_by(DispositionHistory::Id, Order::Asc))
         .bound()
@@ -495,7 +502,7 @@ impl Store {
     /// with the pair's disposition.
     pub async fn workload_summary(
         &self,
-        scan_id: &str,
+        scan_id: &ScanId,
     ) -> Result<Vec<WorkloadSummary>, DbError> {
         let seq = self.seq_of(scan_id).await?;
         let rows = (Query::select()
@@ -564,7 +571,7 @@ impl Store {
             )
             .and_where(
                 Expr::col((WorkloadMembers::Table, WorkloadMembers::ScanId))
-                    .eq(scan_id),
+                    .eq(scan_id.as_str()),
             )
             .group_by_col((WorkloadMembers::Table, WorkloadMembers::Workload))
             .group_by_col((
@@ -584,24 +591,12 @@ impl Store {
         .await?;
         rows.into_iter()
             .map(|row| {
-                let split = |v: Option<String>| -> Vec<String> {
-                    let mut out: Vec<String> = v
-                        .unwrap_or_default()
-                        .split(',')
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    out.sort();
-                    out.dedup();
-                    out
-                };
                 Ok(WorkloadSummary {
-                    workload: row.try_get("workload")?,
-                    environment: row.try_get("environment")?,
+                    pair: row.pair()?,
                     disposition: row.parsed("disposition")?,
                     resources: row.try_get("resources")?,
-                    accounts: split(row.try_get("accounts")?),
-                    regions: split(row.try_get("regions")?),
+                    accounts: distinct(row.try_get("accounts")?),
+                    regions: distinct(row.try_get("regions")?),
                 })
             })
             .collect()
@@ -611,9 +606,8 @@ impl Store {
     /// by kind then name.
     pub async fn pair_members(
         &self,
-        scan_id: &str,
-        workload: &str,
-        environment: &str,
+        scan_id: &ScanId,
+        pair: &PairKey,
     ) -> Result<Vec<MemberDetail>, DbError> {
         let seq = self.seq_of(scan_id).await?;
         let rows = (Query::select()
@@ -646,18 +640,18 @@ impl Store {
             )
             .and_where(
                 Expr::col((WorkloadMembers::Table, WorkloadMembers::ScanId))
-                    .eq(scan_id),
+                    .eq(scan_id.as_str()),
             )
             .and_where(
                 Expr::col((WorkloadMembers::Table, WorkloadMembers::Workload))
-                    .eq(workload),
+                    .eq(pair.workload.as_str()),
             )
             .and_where(
                 Expr::col((
                     WorkloadMembers::Table,
                     WorkloadMembers::Environment,
                 ))
-                .eq(environment),
+                .eq(pair.environment.as_str()),
             ))
         .bound()
         .fetch_all(&self.pool)
@@ -669,7 +663,7 @@ impl Store {
                     serde_json::from_str(&row.try_get::<String, _>("body")?)?;
                 let tags: serde_json::Value =
                     serde_json::from_str(&row.try_get::<String, _>("tags")?)?;
-                let arn: String = row.try_get("arn")?;
+                let arn: Arn = row.parsed("arn")?;
                 // Name: the resource's own name, else its Name tag, else the
                 // last path segment of the ARN.
                 let name = body
@@ -678,28 +672,33 @@ impl Store {
                     .or_else(|| tags.get("Name").and_then(|v| v.as_str()))
                     .map(str::to_string)
                     .unwrap_or_else(|| {
-                        arn.rsplit(['/', ':'])
+                        arn.as_str()
+                            .rsplit(['/', ':'])
                             .next()
-                            .unwrap_or(&arn)
+                            .unwrap_or(arn.as_str())
                             .to_string()
                     });
                 Ok(MemberDetail {
                     arn,
-                    kind: row.try_get("kind")?,
+                    kind: row.parsed("kind")?,
                     service: body
                         .get("product")
                         .and_then(|v| v.as_str())
                         .map(str::to_string),
                     name,
-                    account_id: row.try_get("account_id")?,
-                    region: row.try_get("region")?,
-                    signal: row.try_get("signal")?,
+                    account_id: row.parsed("account_id")?,
+                    region: row.parsed("region")?,
+                    signal: row.parsed("signal")?,
                 })
             })
             .collect::<Result<_, DbError>>()?;
         // The ARN settles resources of one kind that share a name.
         out.sort_by(|a, b| {
-            (&a.kind, &a.name, &a.arn).cmp(&(&b.kind, &b.name, &b.arn))
+            (a.kind.as_str(), &a.name, &a.arn).cmp(&(
+                b.kind.as_str(),
+                &b.name,
+                &b.arn,
+            ))
         });
         Ok(out)
     }
@@ -726,15 +725,7 @@ impl Store {
         .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
-            .map(|row| {
-                Ok((
-                    PairKey::new(
-                        row.try_get::<String, _>("workload")?,
-                        row.try_get::<String, _>("environment")?,
-                    ),
-                    row.parsed("disposition")?,
-                ))
-            })
+            .map(|row| Ok((row.pair()?, row.parsed("disposition")?)))
             .collect()
     }
 
@@ -743,7 +734,7 @@ impl Store {
     /// `profile`, and what is left out of the count.
     pub async fn sizing_inputs(
         &self,
-        scan_id: &str,
+        scan_id: &ScanId,
         profile: &precip_types::Profile,
     ) -> Result<SizingInputs, DbError> {
         let seq = self.seq_of(scan_id).await?;
@@ -751,7 +742,7 @@ impl Store {
         let relationships = self.live_relationships(seq).await?;
         let members = self.members(scan_id).await?;
         let dispositions = self.pair_dispositions().await?;
-        Ok(inputs::sizing_inputs(
+        Ok(SizingInputs::new(
             &resources,
             &relationships,
             &members,
@@ -763,19 +754,20 @@ impl Store {
     /// Oxide Terraform for one pair's resources at a scan.
     pub async fn pair_terraform(
         &self,
-        scan_id: &str,
+        scan_id: &ScanId,
         pair: &PairKey,
     ) -> Result<String, DbError> {
         let seq = self.seq_of(scan_id).await?;
         let resources = self.live_resources(seq).await?;
         let relationships = self.live_relationships(seq).await?;
         let members = self.members(scan_id).await?;
-        Ok(terraform::render(&terraform::Input {
+        Ok(terraform::Input {
             resources: &resources,
             relationships: &relationships,
             members: &members,
             pair,
-        }))
+        }
+        .render())
     }
 
     /// Remove pairs that no resource of `scan_id` belongs to, and
@@ -785,7 +777,7 @@ impl Store {
     /// Returns how many pairs were removed.
     pub async fn prune_stale_pairs(
         &self,
-        scan_id: &str,
+        scan_id: &ScanId,
         keep_user_changed: bool,
     ) -> Result<usize, DbError> {
         let live: std::collections::HashSet<PairKey> =
@@ -809,10 +801,7 @@ impl Store {
             .fetch_all(&self.pool)
             .await?
             {
-                user_changed.insert(PairKey::new(
-                    row.try_get::<String, _>("workload")?,
-                    row.try_get::<String, _>("environment")?,
-                ));
+                user_changed.insert(row.pair()?);
             }
         }
 
@@ -868,15 +857,7 @@ impl Store {
         .fetch_all(&mut *conn)
         .await?;
         rows.into_iter()
-            .map(|row| {
-                Ok((
-                    row.parsed("arn")?,
-                    PairKey::new(
-                        row.try_get::<String, _>("workload")?,
-                        row.try_get::<String, _>("environment")?,
-                    ),
-                ))
-            })
+            .map(|row| Ok((row.parsed("arn")?, row.pair()?)))
             .collect()
     }
 }

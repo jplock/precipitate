@@ -2,6 +2,7 @@
 
 use super::{accent, dim, panel};
 use crate::{App, logo};
+use precip_types::ResourceKind;
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Padding, Paragraph, Row, Table};
 
@@ -63,12 +64,8 @@ pub(crate) fn draw_expanded(app: &mut App, frame: &mut Frame, area: Rect) {
         history_area,
     );
 
-    let title = format!(
-        " {} / {}   {} resources   esc to close ",
-        x.workload,
-        x.environment,
-        x.members.len()
-    );
+    let title =
+        format!(" {}   {} resources   esc to close ", x.pair, x.members.len());
     let names = &app.account_names;
     let rows: Vec<Row> = x
         .members
@@ -76,14 +73,14 @@ pub(crate) fn draw_expanded(app: &mut App, frame: &mut Frame, area: Rect) {
         .map(|m| {
             let account = match names.get(&m.account_id) {
                 Some(n) => n.clone(),
-                None => m.account_id.clone(),
+                None => m.account_id.to_string(),
             };
             Row::new(vec![
-                kind_label(&m.kind, m.service.as_deref()),
+                kind_label(m.kind, m.service.as_deref()),
                 m.name.clone(),
                 account,
-                m.region.clone(),
-                m.signal.replace('_', " "),
+                m.region.to_string(),
+                m.signal.as_str().replace('_', " "),
             ])
         })
         .collect();
@@ -138,7 +135,7 @@ pub(crate) fn draw_workload_table(
         .iter()
         .map(|w| {
             let disposition = w.disposition.to_string();
-            let style = if w.workload == "unassigned" {
+            let style = if w.pair.workload == "unassigned" {
                 Style::default().fg(logo::OX_YELLOW)
             } else {
                 Style::default()
@@ -150,20 +147,22 @@ pub(crate) fn draw_workload_table(
                 ratatui::widgets::Cell::from(format!("{disposition} ·"))
                     .style(dim())
             };
-            let compact = |v: Vec<String>| match v.len() {
-                0 => String::new(),
-                1 => v[0].clone(),
-                n => format!("{} +{}", v[0], n - 1),
+            let compact = |v: Vec<String>| match v.as_slice() {
+                [] => String::new(),
+                [one] => one.clone(),
+                [first, rest @ ..] => format!("{first} +{}", rest.len()),
             };
             let accounts: Vec<String> =
                 w.accounts.iter().map(|id| app.account_label(id)).collect();
             Row::new(vec![
-                ratatui::widgets::Cell::from(w.workload.clone()),
-                ratatui::widgets::Cell::from(w.environment.clone()),
+                ratatui::widgets::Cell::from(w.pair.workload.to_string()),
+                ratatui::widgets::Cell::from(w.pair.environment.to_string()),
                 disposition_cell,
                 ratatui::widgets::Cell::from(w.resources.to_string()),
                 ratatui::widgets::Cell::from(compact(accounts)),
-                ratatui::widgets::Cell::from(compact(w.regions.clone())),
+                ratatui::widgets::Cell::from(compact(
+                    w.regions.iter().map(ToString::to_string).collect(),
+                )),
             ])
             .style(style)
         })
@@ -171,7 +170,7 @@ pub(crate) fn draw_workload_table(
     let widest = app
         .workloads
         .iter()
-        .map(|w| w.workload.len())
+        .map(|w| w.pair.workload.as_str().len())
         .max()
         .unwrap_or(8)
         .clamp(8, 48);
@@ -211,20 +210,20 @@ pub(crate) fn draw_workload_table(
 }
 
 /// A readable resource kind. Managed services name their service.
-pub(crate) fn kind_label(kind: &str, service: Option<&str>) -> String {
-    match (kind, service) {
-        ("managed_service", Some("lambda")) => "lambda function".into(),
-        ("managed_service", Some("dynamodb")) => "dynamodb table".into(),
-        ("managed_service", Some("rds")) => "rds database".into(),
-        ("managed_service", Some("eks")) => "eks cluster".into(),
-        ("managed_service", Some("ecs")) => "ecs cluster".into(),
-        ("managed_service", Some("elasticache")) => {
-            "elasticache cluster".into()
-        }
-        ("managed_service", Some("efs")) => "efs file system".into(),
-        ("managed_service", Some("aks")) => "aks cluster".into(),
-        ("managed_service", Some("netapp_files")) => "netapp volume".into(),
-        ("managed_service", Some(other)) => other.replace('_', " "),
-        (other, _) => other.replace('_', " "),
+pub(crate) fn kind_label(kind: ResourceKind, service: Option<&str>) -> String {
+    let (ResourceKind::ManagedService, Some(service)) = (kind, service) else {
+        return kind.as_str().replace('_', " ");
+    };
+    match service {
+        "lambda" => "lambda function".into(),
+        "dynamodb" => "dynamodb table".into(),
+        "rds" => "rds database".into(),
+        "eks" => "eks cluster".into(),
+        "ecs" => "ecs cluster".into(),
+        "elasticache" => "elasticache cluster".into(),
+        "efs" => "efs file system".into(),
+        "aks" => "aks cluster".into(),
+        "netapp_files" => "netapp volume".into(),
+        other => other.replace('_', " "),
     }
 }

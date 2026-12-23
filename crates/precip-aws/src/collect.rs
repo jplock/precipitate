@@ -3,7 +3,7 @@
 
 use aws_config::SdkConfig;
 use aws_smithy_async::future::pagination_stream::PaginationStream;
-use precip_collect::Collector;
+use precip_collect::Collectors;
 pub(crate) use precip_collect::{
     Collect, CollectError, Collected, Stage, own, owned,
 };
@@ -12,7 +12,6 @@ use precip_types::AccountId;
 use precip_types::scan::Resource;
 use precip_types::{Arn, Body, Region};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 use crate::accounts::CallerIdentity;
 use crate::arn::ArnType;
@@ -157,39 +156,38 @@ pub(crate) fn name_tag(tags: &BTreeMap<String, String>) -> Option<String> {
 
 /// Every collector. Second-stage collectors run after the rest, in this
 /// order.
-pub(crate) fn all() -> Vec<Arc<dyn Collector<RegionContext>>> {
-    vec![
-        Arc::new(ec2::Instances),
-        Arc::new(ec2::Volumes),
-        Arc::new(ec2::Addresses),
-        Arc::new(vpc::Vpcs),
-        Arc::new(vpc::Subnets),
-        Arc::new(vpc::SecurityGroups),
-        Arc::new(vpc::SecurityGroupRules),
-        Arc::new(vpc::RouteTables),
-        Arc::new(vpc::InternetGateways),
-        Arc::new(vpc::NatGateways),
-        Arc::new(vpc::PeeringConnections),
-        Arc::new(autoscaling::Groups),
-        Arc::new(elb::LoadBalancers),
-        Arc::new(elb::TargetGroups),
-        Arc::new(cloudformation::Stacks),
-        Arc::new(managed::Rds),
-        Arc::new(managed::Eks),
-        Arc::new(managed::Ecs),
-        Arc::new(managed::Lambda),
-        Arc::new(managed::ElastiCache),
-        Arc::new(managed::DynamoDb),
-        Arc::new(managed::Efs),
+pub(crate) fn all() -> Collectors<RegionContext> {
+    Collectors::default()
+        .with(ec2::Instances)
+        .with(ec2::Volumes)
+        .with(ec2::Addresses)
+        .with(vpc::Vpcs)
+        .with(vpc::Subnets)
+        .with(vpc::SecurityGroups)
+        .with(vpc::SecurityGroupRules)
+        .with(vpc::RouteTables)
+        .with(vpc::InternetGateways)
+        .with(vpc::NatGateways)
+        .with(vpc::PeeringConnections)
+        .with(autoscaling::Groups)
+        .with(elb::LoadBalancers)
+        .with(elb::TargetGroups)
+        .with(cloudformation::Stacks)
+        .with(managed::Rds)
+        .with(managed::Eks)
+        .with(managed::Ecs)
+        .with(managed::Lambda)
+        .with(managed::ElastiCache)
+        .with(managed::DynamoDb)
+        .with(managed::Efs)
         // Second stage, in order: each reads what ran before it.
-        Arc::new(tagging::Tags),
-        Arc::new(cloudformation::StackResources),
-        Arc::new(autoscaling::LaunchTemplates),
-        Arc::new(autoscaling::LaunchConfigurations),
-        Arc::new(ec2::Images),
-        Arc::new(ec2::InstanceTypes),
-        Arc::new(vpc::PrefixLists),
-    ]
+        .with(tagging::Tags)
+        .with(cloudformation::StackResources)
+        .with(autoscaling::LaunchTemplates)
+        .with(autoscaling::LaunchConfigurations)
+        .with(ec2::Images)
+        .with(ec2::InstanceTypes)
+        .with(vpc::PrefixLists)
 }
 
 #[cfg(test)]
@@ -217,7 +215,7 @@ mod tests {
 
     #[test]
     fn second_stage_collectors_come_last() {
-        let stages: Vec<Stage> = all().iter().map(|c| c.stage()).collect();
+        let stages: Vec<Stage> = all().stages().collect();
         let first_second =
             stages.iter().position(|s| *s == Stage::Second).unwrap();
         assert!(stages[first_second..].iter().all(|s| *s == Stage::Second));

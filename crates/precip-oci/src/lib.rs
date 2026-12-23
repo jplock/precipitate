@@ -15,8 +15,8 @@ mod tenancy;
 use api::Oci;
 pub use config::ConfigError;
 use precip_collect::http::HttpError;
-use precip_collect::{Collected, ProgressSender, emit, scan_regions, selected};
-use precip_types::scan::{ScanTarget, TargetStatus};
+use precip_collect::{Collected, Progress, Scanned, Selection};
+use precip_types::scan::TargetStatus;
 use precip_types::{Provider, Region, Scan, ScanEvent};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -56,6 +56,25 @@ pub struct Options {
     pub regions: Vec<Region>,
 }
 
+impl Options {
+    /// The active compartments these options select, sorted by name.
+    fn select(&self, all: Vec<Compartment>) -> Vec<Compartment> {
+        let accounts = Selection {
+            only: &self.compartments,
+            except: &self.exclude_compartments,
+        };
+        let mut out: Vec<Compartment> = all
+            .into_iter()
+            .filter(|c| {
+                c.state == "ACTIVE"
+                    && accounts.includes(&[c.id.as_str(), c.name.as_str()])
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        out
+    }
+}
+
 /// A signed-in client for one tenancy.
 #[derive(Debug, Clone)]
 pub struct Credential {
@@ -67,108 +86,96 @@ pub struct Credential {
     caller: String,
 }
 
-/// Sign in with a profile of the OCI CLI's configuration file: `profile`,
-/// else `OCI_CLI_PROFILE`, else `DEFAULT`, from `OCI_CLI_CONFIG_FILE` or
-/// `~/.oci/config`. A profile with `security_token_file` signs in with
-/// the session `oci session authenticate` created.
-pub fn load_credential(profile: Option<&str>) -> Result<Credential, ScanError> {
-    let name = config::profile_name(profile);
-    let p = config::load(&config::default_path(), &name)
-        .map_err(ScanError::Config)?;
-    let (signer, caller) =
-        config::signer(&p, &name).map_err(ScanError::Config)?;
-    let domain = config::domain(&p.tenancy).map_err(ScanError::Config)?;
-    let realm = config::realm(&p.tenancy).map_err(ScanError::Config)?;
-    Ok(Credential {
-        oci: Oci::new(signer, domain).map_err(ScanError::Client)?,
-        tenancy: p.tenancy,
-        region: p.region,
-        realm,
-        caller,
-    })
-}
-
-/// Scan every selected compartment in every selected region.
-pub async fn scan_estate(
-    credential: &Credential,
-    opts: &Options,
-    progress: Option<ProgressSender>,
-) -> Result<Scan, ScanError> {
-    let c = credential;
-    let mut scan = Scan {
-        id: uuid::Uuid::now_v7().to_string(),
-        provider: Provider::Oci,
-        started: jiff::Timestamp::now(),
-        finished: None,
-        caller: c.caller.clone(),
-        targets: Vec::new(),
-        resources: Vec::new(),
-        relationships: Vec::new(),
-    };
-    let all = tenancy::compartments(&c.oci, &c.region, &c.tenancy)
-        .await
-        .map_err(ScanError::Compartments)?;
-    let compartments = select(all, opts);
-    if compartments.is_empty() {
-        return Err(ScanError::NoCompartments);
-    }
-    let regions: Vec<String> = tenancy::regions(&c.oci, &c.region, &c.tenancy)
-        .await
-        .map_err(ScanError::Regions)?
-        .into_iter()
-        .filter(|r| {
-            opts.regions.is_empty()
-                || opts.regions.iter().any(|o| o.as_str() == r)
+impl Credential {
+    /// Sign in with a profile of the OCI CLI's configuration file: `profile`,
+    /// else `OCI_CLI_PROFILE`, else `DEFAULT`, from `OCI_CLI_CONFIG_FILE` or
+    /// `~/.oci/config`. A profile with `security_token_file` signs in with
+    /// the session `oci session authenticate` created.
+    pub fn load(profile: Option<&str>) -> Result<Self, ScanError> {
+        let name = config::profile_name(profile);
+        let p = config::load(&config::default_path(), &name)
+            .map_err(ScanError::Config)?;
+        let (signer, caller) =
+            config::signer(&p, &name).map_err(ScanError::Config)?;
+        let domain = config::domain(&p.tenancy).map_err(ScanError::Config)?;
+        let realm = config::realm(&p.tenancy).map_err(ScanError::Config)?;
+        Ok(Self {
+            oci: Oci::new(signer, domain).map_err(ScanError::Client)?,
+            tenancy: p.tenancy,
+            region: p.region,
+            realm,
+            caller,
         })
-        .collect();
-    if regions.is_empty() {
-        return Err(ScanError::NoRegions);
     }
-    emit(
-        &progress,
-        ScanEvent::AccountsDiscovered { total: compartments.len() },
-    );
-    scan.resources.extend(compartments.iter().map(|x| x.to_resource(&c.realm)));
 
-    let mut plans = Vec::new();
-    for r in &regions {
-        plans.push(tenancy::plan(&c.oci, r, &c.tenancy).await);
-    }
-    let plans = Arc::new(plans);
-    let at_once = Arc::new(Semaphore::new(COMPARTMENTS_AT_ONCE));
-    let mut tasks = tokio::task::JoinSet::new();
-    for compartment in compartments {
-        let oci = c.oci.clone();
-        let plans = plans.clone();
-        let progress = progress.clone();
-        let at_once = at_once.clone();
-        tasks.spawn(async move {
-            let _permit = at_once.acquire().await;
-            scan_compartment(oci, compartment, &plans, &progress).await
-        });
-    }
-    while let Some(joined) = tasks.join_next().await {
-        match joined {
-            Ok((targets, got)) => {
-                scan.targets.extend(targets);
-                scan.resources.extend(got.resources);
-                scan.relationships.extend(got.relationships);
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "compartment scan task failed")
+    /// Scan every selected compartment in every selected region.
+    pub async fn scan(
+        &self,
+        opts: &Options,
+        progress: &Progress,
+    ) -> Result<Scan, ScanError> {
+        let mut scan = Scan::start(Provider::Oci, self.caller.clone());
+        let all = tenancy::compartments(&self.oci, &self.region, &self.tenancy)
+            .await
+            .map_err(ScanError::Compartments)?;
+        let compartments = opts.select(all);
+        if compartments.is_empty() {
+            return Err(ScanError::NoCompartments);
+        }
+        let regions: Vec<String> =
+            tenancy::regions(&self.oci, &self.region, &self.tenancy)
+                .await
+                .map_err(ScanError::Regions)?
+                .into_iter()
+                .filter(|r| {
+                    opts.regions.is_empty()
+                        || opts.regions.iter().any(|o| o.as_str() == r)
+                })
+                .collect();
+        if regions.is_empty() {
+            return Err(ScanError::NoRegions);
+        }
+        progress
+            .send(ScanEvent::AccountsDiscovered { total: compartments.len() });
+        scan.resources
+            .extend(compartments.iter().map(|x| x.to_resource(&self.realm)));
+
+        let mut plans = Vec::new();
+        for r in &regions {
+            plans.push(tenancy::plan(&self.oci, r, &self.tenancy).await);
+        }
+        let plans = Arc::new(plans);
+        let at_once = Arc::new(Semaphore::new(COMPARTMENTS_AT_ONCE));
+        let mut tasks = tokio::task::JoinSet::new();
+        for compartment in compartments {
+            let oci = self.oci.clone();
+            let plans = plans.clone();
+            let progress = progress.clone();
+            let at_once = at_once.clone();
+            tasks.spawn(async move {
+                let _permit = at_once.acquire().await;
+                scan_compartment(oci, compartment, &plans, &progress).await
+            });
+        }
+        while let Some(joined) = tasks.join_next().await {
+            match joined {
+                Ok(scanned) => scanned.add_to(&mut scan),
+                Err(e) => {
+                    tracing::error!(error = %e, "compartment scan task failed")
+                }
             }
         }
+        scan.targets.sort_by(|a, b| {
+            (&a.account_id, &a.region).cmp(&(&b.account_id, &b.region))
+        });
+        let scan = scan.finish();
+        tracing::info!(
+            targets = scan.targets.len(),
+            resources = scan.resources.len(),
+            "OCI scan finished"
+        );
+        Ok(scan)
     }
-    scan.targets.sort_by(|a, b| {
-        (&a.account_id, &a.region).cmp(&(&b.account_id, &b.region))
-    });
-    scan.finished = Some(jiff::Timestamp::now());
-    tracing::info!(
-        targets = scan.targets.len(),
-        resources = scan.resources.len(),
-        "OCI scan finished"
-    );
-    Ok(scan)
 }
 
 /// One compartment's regions: skipped where Resource Search found
@@ -178,16 +185,13 @@ async fn scan_compartment(
     oci: Oci,
     compartment: Compartment,
     plans: &[RegionPlan],
-    progress: &Option<ProgressSender>,
-) -> (Vec<ScanTarget>, Collected) {
+    progress: &Progress,
+) -> Scanned {
     let account = compartment.account_id();
-    emit(
-        progress,
-        ScanEvent::AccountStarted {
-            account_id: account.clone(),
-            name: Some(compartment.name.clone()),
-        },
-    );
+    progress.send(ScanEvent::AccountStarted {
+        account_id: account.clone(),
+        name: Some(compartment.name.clone()),
+    });
     let empty = |p: &RegionPlan| {
         p.occupied.as_ref().is_some_and(|o| !o.contains(&compartment.id))
     };
@@ -195,53 +199,36 @@ async fn scan_compartment(
         plans.iter().partition(|p| empty(p));
     let domains: HashMap<String, Result<Vec<String>, String>> =
         planned.iter().map(|p| (p.region.clone(), p.domains.clone())).collect();
-    scan_regions(
-        progress,
-        &account,
-        planned.iter().map(|p| Region::from(p.region.as_str())).collect(),
-        skipped.iter().map(|p| Region::from(p.region.as_str())).collect(),
-        REGIONS_AT_ONCE,
-        |region| {
-            let oci = oci.clone();
-            let compartment = compartment.id.clone();
-            let domains = domains.get(region.as_str()).cloned();
-            async move {
-                match domains {
-                    Some(Ok(domains)) => {
-                        let ctx = collect::Pair {
-                            oci,
-                            region: region.to_string(),
-                            compartment,
-                            domains,
-                        };
-                        precip_collect::run(collect::all(), Arc::new(ctx)).await
+    progress
+        .scan_regions(
+            &account,
+            planned.iter().map(|p| Region::from(p.region.as_str())).collect(),
+            skipped.iter().map(|p| Region::from(p.region.as_str())).collect(),
+            REGIONS_AT_ONCE,
+            |region| {
+                let oci = oci.clone();
+                let compartment = compartment.id.clone();
+                let domains = domains.get(region.as_str()).cloned();
+                async move {
+                    match domains {
+                        Some(Ok(domains)) => {
+                            let ctx = collect::Pair {
+                                oci,
+                                region: region.to_string(),
+                                compartment,
+                                domains,
+                            };
+                            collect::all().run(ctx).await
+                        }
+                        Some(Err(why)) => {
+                            (Collected::default(), TargetStatus::Failed(why))
+                        }
+                        None => (Collected::default(), TargetStatus::Empty),
                     }
-                    Some(Err(why)) => {
-                        (Collected::default(), TargetStatus::Failed(why))
-                    }
-                    None => (Collected::default(), TargetStatus::Empty),
                 }
-            }
-        },
-    )
-    .await
-}
-
-/// name.
-fn select(all: Vec<Compartment>, opts: &Options) -> Vec<Compartment> {
-    let mut out: Vec<Compartment> = all
-        .into_iter()
-        .filter(|c| {
-            c.state == "ACTIVE"
-                && selected(
-                    &[c.id.as_str(), c.name.as_str()],
-                    &opts.compartments,
-                    &opts.exclude_compartments,
-                )
-        })
-        .collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
-    out
+            },
+        )
+        .await
 }
 
 #[cfg(test)]
@@ -269,17 +256,17 @@ mod tests {
         let names = |v: Vec<Compartment>| -> Vec<String> {
             v.into_iter().map(|c| c.name).collect()
         };
-        assert_eq!(names(select(all(), &Options::default())), ["a", "b"]);
+        assert_eq!(names(Options::default().select(all())), ["a", "b"]);
         let only = Options {
             compartments: vec!["c.b".into(), "old".into()],
             ..Default::default()
         };
-        assert_eq!(names(select(all(), &only)), ["b"]);
+        assert_eq!(names(only.select(all())), ["b"]);
         let except = Options {
             exclude_compartments: vec!["a".into()],
             ..Default::default()
         };
-        assert_eq!(names(select(all(), &except)), ["b"]);
+        assert_eq!(names(except.select(all())), ["b"]);
     }
 
     fn credential(script: Arc<Script>) -> Credential {
@@ -345,11 +332,10 @@ mod tests {
             ("/20160918/", ok(serde_json::json!([]))),
         ]));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let scan = block_on(scan_estate(
-            &credential(script.clone()),
-            &Options::default(),
-            Some(tx),
-        ))
+        let scan = block_on(
+            credential(script.clone())
+                .scan(&Options::default(), &Progress::to(tx)),
+        )
         .unwrap();
         assert_eq!(scan.provider, Provider::Oci);
         assert_eq!(scan.caller, "ocid1.user.oc1..u");
@@ -409,8 +395,8 @@ mod tests {
             ),
         ]));
         let c = credential(script);
-        let scan =
-            block_on(scan_estate(&c, &Options::default(), None)).unwrap();
+        let scan = block_on(c.scan(&Options::default(), &Progress::default()))
+            .unwrap();
         let TargetStatus::Failed(why) = &scan.targets[0].status else {
             panic!("{:?}", scan.targets)
         };
@@ -418,7 +404,7 @@ mod tests {
         let nobody =
             Options { compartments: vec!["nope".into()], ..Default::default() };
         assert!(matches!(
-            block_on(scan_estate(&c, &nobody, None)),
+            block_on(c.scan(&nobody, &Progress::default())),
             Err(ScanError::NoCompartments)
         ));
         let nowhere = Options {
@@ -426,7 +412,7 @@ mod tests {
             ..Default::default()
         };
         assert!(matches!(
-            block_on(scan_estate(&c, &nowhere, None)),
+            block_on(c.scan(&nowhere, &Progress::default())),
             Err(ScanError::NoRegions)
         ));
     }

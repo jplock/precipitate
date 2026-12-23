@@ -2,14 +2,13 @@
 
 use crate::api::{Oci, PAGE, Rows, Service};
 use crate::{compute, network};
-use precip_collect::Collector;
+use precip_collect::Collectors;
 use precip_collect::http::HttpError;
 use precip_types::scan::Resource;
 use precip_types::{AccountId, Arn, Body, Region};
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::sync::Arc;
 
 /// One compartment in one region.
 pub(crate) struct Pair {
@@ -110,8 +109,8 @@ pub(crate) fn is_gone(v: &Value) -> bool {
 }
 
 /// Every collector.
-pub(crate) fn all() -> Vec<Arc<dyn Collector<Pair>>> {
-    vec![Arc::new(compute::Compute), Arc::new(network::Network)]
+pub(crate) fn all() -> Collectors<Pair> {
+    Collectors::default().with(compute::Compute).with(network::Network)
 }
 
 #[cfg(test)]

@@ -13,7 +13,7 @@ use precip_engine::schedule::holidays::Holiday;
 use precip_engine::schedule::{
     Blackout, GlobalRules, Schedule, Status, Weekdays,
 };
-use precip_types::{WorkloadName, fold_chain};
+use precip_types::{PairKey, WorkloadName};
 use sea_query::{Expr, ExprTrait, Order, Query};
 use sqlx::{Row, SqliteConnection};
 
@@ -149,13 +149,11 @@ impl Store {
 
     pub async fn set_disposition(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         disposition: precip_types::Disposition,
     ) -> Result<(), DbError> {
         self.set_disposition_with(
-            workload,
-            environment,
+            pair,
             disposition,
             DispositionSource::User,
             None,
@@ -166,20 +164,16 @@ impl Store {
     /// A change to the value the pair already has is not recorded.
     pub async fn set_disposition_with(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         disposition: precip_types::Disposition,
         source: DispositionSource,
         note: Option<&str>,
     ) -> Result<(), DbError> {
-        if self.disposition_of(workload, environment).await?
-            == Some(disposition)
-        {
+        if self.disposition_of(pair).await? == Some(disposition) {
             return Ok(());
         }
         self.apply(PlanEvent::DispositionSet {
-            workload: workload.into(),
-            environment: environment.into(),
+            pair: pair.clone(),
             disposition,
             source,
             note: note.map(str::to_string),
@@ -204,23 +198,22 @@ impl Store {
         .map(|_| ())
     }
 
-    /// Record that `alias` is really `workload`; the next regroup moves
-    /// its resources.
     /// Record that `alias` is really `workload`. Folding a name into
     /// itself changes nothing and records nothing; a fold that would loop
-    /// back to `alias` through earlier folds is refused.
+    /// back to `alias` through earlier folds is refused. The next regroup moves the
+    /// resources.
     pub async fn merge_workload(
         &self,
-        alias: &str,
-        workload: &str,
+        alias: &WorkloadName,
+        workload: &WorkloadName,
     ) -> Result<(), DbError> {
-        let (alias, workload) = (alias.trim(), workload.trim());
+        let alias = WorkloadName::from(alias.as_str().trim());
+        let workload = WorkloadName::from(workload.as_str().trim());
         if alias == workload {
             return Ok(());
         }
-        let chain =
-            fold_chain(&self.aliases().await?, &WorkloadName::from(workload));
-        if chain.iter().any(|w| w.as_str() == alias) {
+        let chain = self.folds().await?.chain(&workload);
+        if chain.contains(&alias) {
             let path: Vec<&str> =
                 chain.iter().map(WorkloadName::as_str).collect();
             return Err(DbError::Invalid(format!(
@@ -228,12 +221,9 @@ impl Store {
                 path.join(" → ")
             )));
         }
-        self.apply(PlanEvent::WorkloadMerged {
-            alias: alias.into(),
-            into: workload.into(),
-        })
-        .await
-        .map(|_| ())
+        self.apply(PlanEvent::WorkloadMerged { alias, into: workload })
+            .await
+            .map(|_| ())
     }
 
     pub async fn set_global_rules(
@@ -261,24 +251,22 @@ impl Store {
     }
 
     pub async fn add_blackout(&self, b: &Blackout) -> Result<(), DbError> {
-        self.apply(PlanEvent::blackout(b, true)).await.map(|_| ())
+        self.apply(PlanEvent::BlackoutAdded(b.into())).await.map(|_| ())
     }
 
     pub async fn remove_blackout(&self, b: &Blackout) -> Result<(), DbError> {
-        self.apply(PlanEvent::blackout(b, false)).await.map(|_| ())
+        self.apply(PlanEvent::BlackoutRemoved(b.into())).await.map(|_| ())
     }
 
     pub async fn set_pair_rule(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         weekdays: Option<&Weekdays>,
         earliest: Option<Date>,
         priority: i32,
     ) -> Result<(), DbError> {
         self.apply(PlanEvent::PairRuleSet {
-            workload: workload.into(),
-            environment: environment.into(),
+            pair: pair.clone(),
             weekdays: weekdays.map(Weekdays::to_spec).unwrap_or_default(),
             earliest,
             priority,
@@ -289,15 +277,13 @@ impl Store {
 
     pub async fn set_pair_plan(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         wave: u32,
         duration_days: u32,
         weight: u32,
     ) -> Result<(), DbError> {
         self.apply(PlanEvent::PairPlanSet {
-            workload: workload.into(),
-            environment: environment.into(),
+            pair: pair.clone(),
             wave,
             duration_days,
             weight,
@@ -337,16 +323,12 @@ impl Store {
 
     pub async fn add_dependency(
         &self,
-        workload: &str,
-        environment: &str,
-        on_workload: &str,
-        on_environment: &str,
+        pair: &PairKey,
+        on: &PairKey,
     ) -> Result<(), DbError> {
         self.apply(PlanEvent::DependencyAdded {
-            workload: workload.into(),
-            environment: environment.into(),
-            on_workload: on_workload.into(),
-            on_environment: on_environment.into(),
+            pair: pair.clone(),
+            on: on.clone(),
         })
         .await
         .map(|_| ())
@@ -354,16 +336,12 @@ impl Store {
 
     pub async fn remove_dependency(
         &self,
-        workload: &str,
-        environment: &str,
-        on_workload: &str,
-        on_environment: &str,
+        pair: &PairKey,
+        on: &PairKey,
     ) -> Result<(), DbError> {
         self.apply(PlanEvent::DependencyRemoved {
-            workload: workload.into(),
-            environment: environment.into(),
-            on_workload: on_workload.into(),
-            on_environment: on_environment.into(),
+            pair: pair.clone(),
+            on: on.clone(),
         })
         .await
         .map(|_| ())
@@ -373,8 +351,7 @@ impl Store {
     /// is today or later; senseless transitions are refused.
     pub async fn set_pair_status(
         &self,
-        workload: &str,
-        environment: &str,
+        pair: &PairKey,
         status: Status,
         date: Option<Date>,
         today: Date,
@@ -382,8 +359,7 @@ impl Store {
     ) -> Result<(), DbError> {
         self.apply_as_of(
             PlanEvent::StatusChanged {
-                workload: workload.into(),
-                environment: environment.into(),
+                pair: pair.clone(),
                 status,
                 date,
                 note: note.map(str::to_string),

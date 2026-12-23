@@ -2,6 +2,7 @@
 
 use super::{accent, dim, panel, stat_card};
 use crate::{App, Screen, logo};
+use precip_types::ResourceKind;
 use ratatui::prelude::*;
 use ratatui::widgets::{List, ListItem, Padding, Paragraph, Row, Table};
 
@@ -27,8 +28,6 @@ pub(crate) fn draw_overview(app: &App, frame: &mut Frame, area: Rect) {
         );
         return;
     };
-    let count = |k: &str| o.by_kind.get(k).copied().unwrap_or(0);
-    let managed = count("managed_service");
     let [cards, breakdown] =
         Layout::vertical([Constraint::Length(4), Constraint::Min(4)])
             .areas(area);
@@ -38,20 +37,27 @@ pub(crate) fn draw_overview(app: &App, frame: &mut Frame, area: Rect) {
         ("Accounts", o.accounts.to_string(), format!("{} regions", o.regions)),
         (
             "Instances",
-            count("instance").to_string(),
-            format!("{} scale groups", count("scale_group")),
+            o.count(ResourceKind::Instance).to_string(),
+            format!("{} scale groups", o.count(ResourceKind::ScaleGroup)),
         ),
         (
             "Volumes",
-            count("volume").to_string(),
-            format!("{} images", count("image")),
+            o.count(ResourceKind::Volume).to_string(),
+            format!("{} images", o.count(ResourceKind::Image)),
         ),
         (
             "Networking",
-            count("network").to_string(),
-            format!("networks, {} security groups", count("security_group")),
+            o.count(ResourceKind::Network).to_string(),
+            format!(
+                "networks, {} security groups",
+                o.count(ResourceKind::SecurityGroup)
+            ),
         ),
-        ("Managed", managed.to_string(), "no Oxide equivalent".to_string()),
+        (
+            "Managed",
+            o.count(ResourceKind::ManagedService).to_string(),
+            "no Oxide equivalent".to_string(),
+        ),
     ];
     for (i, (title, value, note)) in cards.into_iter().enumerate() {
         frame.render_widget(stat_card(title, value, &note), card_areas[i]);
@@ -60,7 +66,9 @@ pub(crate) fn draw_overview(app: &App, frame: &mut Frame, area: Rect) {
     let rows: Vec<Row> = o
         .by_kind
         .iter()
-        .map(|(k, n)| Row::new(vec![k.replace('_', " "), n.to_string()]))
+        .map(|(k, n)| {
+            Row::new(vec![k.as_str().replace('_', " "), n.to_string()])
+        })
         .collect();
     frame.render_widget(
         Table::new(rows, [Constraint::Length(28), Constraint::Length(10)])
@@ -125,7 +133,7 @@ pub(crate) fn draw_accounts(app: &App, frame: &mut Frame, area: Rect) {
             Row::new(vec![
                 match &a.name {
                     Some(n) => format!("{n} ({id})"),
-                    None => app.account_label(id.as_str()),
+                    None => app.account_label(id),
                 },
                 format!("{}/{}", a.done, a.planned),
                 a.skipped.to_string(),

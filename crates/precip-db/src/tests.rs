@@ -2,6 +2,7 @@ use super::*;
 use crate::kinds::Setting;
 use crate::query::Bound;
 use crate::scans::content_hash;
+use crate::schedule::PlanEvent;
 use crate::schema::{
     RelationshipVersions, ResourceVersions, Settings, WorkloadOverrides,
 };
@@ -12,8 +13,8 @@ use precip_types::scan::{
     Edge, Relationship, Resource, ResourceKind, ScanTarget, TargetStatus,
 };
 use precip_types::{
-    Arn, Disposition, GroupingConfig, MemberMap, PairKey, Provider, Scan,
-    WorkloadMember,
+    Arn, Disposition, EnvName, GroupingConfig, GroupingSignal, MemberMap,
+    PairKey, Provider, Scan, WorkloadFolds, WorkloadMember,
 };
 use sea_query::{Expr, ExprTrait, Query};
 use std::collections::BTreeMap;
@@ -110,7 +111,7 @@ async fn changed_resource_gets_a_new_version_and_old_one_closes() {
     assert_eq!(history[1].3["instance_type"], "m6i.xlarge");
 
     let d = store.diff_scans(1, 2).await.unwrap();
-    assert_eq!(d.changed, vec![I1.to_string()]);
+    assert_eq!(d.changed, [I1]);
 }
 
 #[tokio::test]
@@ -130,7 +131,7 @@ async fn hosts_that_go_away_and_come_back_are_tracked() {
         .unwrap();
     assert_eq!((s2.unchanged, s2.added), (1, 0));
     let d = store.diff_scans(1, 2).await.unwrap();
-    assert_eq!(d.removed, vec![I2.to_string()]);
+    assert_eq!(d.removed, [I2]);
     assert_eq!(store.resource_count(2).await.unwrap(), 1);
 
     let s3 = store
@@ -145,7 +146,7 @@ async fn hosts_that_go_away_and_come_back_are_tracked() {
     let history = store.history(I2).await.unwrap();
     assert_eq!(history.len(), 2);
     let d = store.diff_scans(2, 3).await.unwrap();
-    assert_eq!(d.added, vec![I2.to_string()]);
+    assert_eq!(d.added, [I2]);
 }
 
 // --- grouping fixtures ---
@@ -224,14 +225,11 @@ async fn summaries_count_each_account_and_region_once() {
         vec![],
     ))
     .await;
-    let summary = store.workload_summary("s").await.unwrap();
-    let shop = summary
-        .iter()
-        .find(|w| w.workload == "shop" && w.environment == "prod")
-        .unwrap();
+    let summary = store.workload_summary(&"s".into()).await.unwrap();
+    let shop = summary.iter().find(|w| w.pair.is("shop", "prod")).unwrap();
     assert_eq!(shop.resources, 3);
-    assert_eq!(shop.accounts, vec![ACCT.to_string()]);
-    assert_eq!(shop.regions, vec!["us-east-1", "us-west-2"]);
+    assert_eq!(shop.accounts, [ACCT]);
+    assert_eq!(shop.regions, ["us-east-1", "us-west-2"]);
     let overview = store.overview(1).await.unwrap();
     assert_eq!((overview.accounts, overview.regions), (1, 2));
     // Each new scan takes the next sequence number.
@@ -255,18 +253,25 @@ async fn pair_members_lists_each_resource_with_kind_name_and_signal() {
         vec![rel(V1, Edge::AttachedTo, I1)],
     ))
     .await;
-    let members = store.pair_members("s", "billing", "prod").await.unwrap();
-    let summary: Vec<(String, String, String)> =
+    let members = store
+        .pair_members(&"s".into(), &PairKey::new("billing", "prod"))
+        .await
+        .unwrap();
+    let summary: Vec<(ResourceKind, String, GroupingSignal)> =
         members.into_iter().map(|m| (m.kind, m.name, m.signal)).collect();
     assert_eq!(
         summary,
         vec![
-            ("instance".into(), "web-1".into(), "tag".into()),
-            ("volume".into(), "vol-1".into(), "attached".into()),
+            (ResourceKind::Instance, "web-1".into(), GroupingSignal::Tag),
+            (ResourceKind::Volume, "vol-1".into(), GroupingSignal::Attached),
         ]
     );
     assert!(
-        store.pair_members("s", "billing", "dev").await.unwrap().is_empty()
+        store
+            .pair_members(&"s".into(), &PairKey::new("billing", "dev"))
+            .await
+            .unwrap()
+            .is_empty()
     );
 }
 
@@ -294,38 +299,42 @@ async fn a_pairs_terraform_holds_its_instances_and_attached_disks() {
     ))
     .await;
     let pair = PairKey::new("billing", "prod");
-    let tf = store.pair_terraform("s", &pair).await.unwrap();
+    let tf = store.pair_terraform(&"s".into(), &pair).await.unwrap();
     assert!(tf.contains("resource \"oxide_project\" \"billing-prod\""), "{tf}");
     assert!(tf.contains("resource \"oxide_instance\" \"web-1\""), "{tf}");
     assert!(tf.contains("oxide_disk.vol-1.id"), "{tf}");
     assert!(!tf.contains("i-2"), "the other pair's instance is left out");
 }
 
+fn folds(pairs: &[(&str, &str)]) -> WorkloadFolds {
+    pairs.iter().map(|(a, b)| ((*a).into(), (*b).into())).collect()
+}
+
 #[tokio::test]
 async fn folding_a_workload_into_itself_records_nothing() {
     let store = memory_store().await;
     let before = store.events().await.unwrap().len();
-    store.merge_workload("shop", " shop ").await.unwrap();
+    store.merge_workload(&"shop".into(), &" shop ".into()).await.unwrap();
     assert_eq!(store.events().await.unwrap().len(), before);
-    assert!(store.aliases().await.unwrap().is_empty());
-    store.merge_workload("shop-eu", "shop").await.unwrap();
+    assert_eq!(store.folds().await.unwrap(), WorkloadFolds::default());
+    store.merge_workload(&"shop-eu".into(), &"shop".into()).await.unwrap();
     assert_eq!(store.events().await.unwrap().len(), before + 1);
-    assert_eq!(store.aliases().await.unwrap().len(), 1);
+    assert_eq!(store.folds().await.unwrap(), folds(&[("shop-eu", "shop")]));
 }
 
 #[tokio::test]
 async fn a_fold_that_would_loop_is_refused() {
     let store = memory_store().await;
-    store.merge_workload("a", "b").await.unwrap();
-    store.merge_workload("b", "c").await.unwrap();
+    store.merge_workload(&"a".into(), &"b".into()).await.unwrap();
+    store.merge_workload(&"b".into(), &"c".into()).await.unwrap();
     let before = store.events().await.unwrap().len();
-    let err = store.merge_workload("c", "a").await.unwrap_err();
+    let err = store.merge_workload(&"c".into(), &"a".into()).await.unwrap_err();
     assert!(err.to_string().contains("a → b → c"), "{err}");
     assert_eq!(store.events().await.unwrap().len(), before, "nothing recorded");
-    store.merge_workload("a", "c").await.unwrap();
+    store.merge_workload(&"a".into(), &"c".into()).await.unwrap();
     assert_eq!(
-        store.aliases().await.unwrap().len(),
-        2,
+        store.folds().await.unwrap(),
+        folds(&[("a", "c"), ("b", "c")]),
         "refolding a name replaces its fold"
     );
 }
@@ -339,24 +348,26 @@ async fn disposition_changes_are_kept_as_lineage() {
     ))
     .await;
     store
-        .set_disposition("billing", "prod", Disposition::Retire)
+        .set_disposition(&PairKey::new("billing", "prod"), Disposition::Retire)
         .await
         .unwrap();
     store
-        .set_disposition("billing", "prod", Disposition::Retire)
+        .set_disposition(&PairKey::new("billing", "prod"), Disposition::Retire)
         .await
         .unwrap();
     store
         .set_disposition_with(
-            "billing",
-            "prod",
+            &PairKey::new("billing", "prod"),
             Disposition::Rehost,
             DispositionSource::User,
             Some("stakeholder review"),
         )
         .await
         .unwrap();
-    let h = store.disposition_history("billing", "prod").await.unwrap();
+    let h = store
+        .disposition_history(&PairKey::new("billing", "prod"))
+        .await
+        .unwrap();
     let steps: Vec<(Option<Disposition>, Disposition, &str)> = h
         .iter()
         .map(|c| (c.previous, c.disposition, c.source.as_str()))
@@ -386,15 +397,18 @@ async fn pruning_drops_untouched_stale_pairs_and_keeps_user_decisions() {
         vec![],
     ))
     .await;
-    store.set_disposition("kept", "prod", Disposition::Retain).await.unwrap();
+    store
+        .set_disposition(&PairKey::new("kept", "prod"), Disposition::Retain)
+        .await
+        .unwrap();
     // Next scan: only i-1 remains, regrouped under a new name.
     let mut s2 =
         fixture("s2", vec![inst("i-1", &[("app", "new-prod")])], vec![]);
     s2.started = "2026-10-02T00:00:00Z".parse().unwrap();
     store.record_scan(&s2).await.unwrap();
-    store.group_scan("s2", &GroupingConfig::default()).await.unwrap();
+    store.group_scan(&"s2".into(), &GroupingConfig::default()).await.unwrap();
 
-    let removed = store.prune_stale_pairs("s2", true).await.unwrap();
+    let removed = store.prune_stale_pairs(&"s2".into(), true).await.unwrap();
     assert_eq!(removed, 2, "old and gone go; kept stays because a user set it");
     let names: Vec<String> = store
         .pair_dispositions()
@@ -405,11 +419,15 @@ async fn pruning_drops_untouched_stale_pairs_and_keeps_user_decisions() {
         .collect();
     assert_eq!(names, vec!["kept".to_string(), "new".to_string()]);
     assert!(
-        !store.disposition_history("old", "prod").await.unwrap().is_empty(),
+        !store
+            .disposition_history(&PairKey::new("old", "prod"))
+            .await
+            .unwrap()
+            .is_empty(),
         "history is lineage, never pruned"
     );
 
-    let removed = store.prune_stale_pairs("s2", false).await.unwrap();
+    let removed = store.prune_stale_pairs(&"s2".into(), false).await.unwrap();
     assert_eq!(removed, 1, "forced prune removes the user-set pair too");
 }
 
@@ -433,9 +451,9 @@ async fn waves_spans_and_rollback_round_trip() {
     rules.nonprod_before_prod = false;
     store.set_global_rules(&rules).await.unwrap();
     store.set_wave(2, "finance", Some(date(2026, 12, 1))).await.unwrap();
-    store.set_pair_plan("erp", "prod", 2, 3, 2).await.unwrap();
+    store.set_pair_plan(&PairKey::new("erp", "prod"), 2, 3, 2).await.unwrap();
     assert!(matches!(
-        store.set_pair_plan("erp", "prod", 0, 1, 1).await,
+        store.set_pair_plan(&PairKey::new("erp", "prod"), 0, 1, 1).await,
         Err(DbError::Invalid(_))
     ));
     let waves = store.waves().await.unwrap();
@@ -459,8 +477,7 @@ async fn waves_spans_and_rollback_round_trip() {
     assert!(matches!(
         store
             .set_pair_status(
-                "shop",
-                "dev",
+                &PairKey::new("shop", "dev"),
                 Status::RolledBack,
                 None,
                 today,
@@ -471,8 +488,7 @@ async fn waves_spans_and_rollback_round_trip() {
     ));
     store
         .set_pair_status(
-            "shop",
-            "dev",
+            &PairKey::new("shop", "dev"),
             Status::Migrated,
             Some(today),
             today,
@@ -482,8 +498,7 @@ async fn waves_spans_and_rollback_round_trip() {
         .unwrap();
     store
         .set_pair_status(
-            "shop",
-            "dev",
+            &PairKey::new("shop", "dev"),
             Status::RolledBack,
             None,
             today,
@@ -492,7 +507,7 @@ async fn waves_spans_and_rollback_round_trip() {
         .await
         .unwrap();
     assert_eq!(
-        store.pair_status("shop", "dev").await.unwrap().status,
+        store.pair_status(&PairKey::new("shop", "dev")).await.unwrap().status,
         Status::RolledBack
     );
     let (_, s) = store.compute_schedule(today, Trigger::Command).await.unwrap();
@@ -522,8 +537,7 @@ async fn verification_flags_migrated_pairs_still_in_aws() {
     let today = date(2026, 10, 14);
     store
         .set_pair_status(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Status::Migrated,
             Some(today),
             today,
@@ -531,9 +545,9 @@ async fn verification_flags_migrated_pairs_still_in_aws() {
         )
         .await
         .unwrap();
-    let v = store.verify_migrated("s1").await.unwrap();
+    let v = store.verify_migrated(&"s1".into()).await.unwrap();
     assert_eq!(v.len(), 1);
-    assert_eq!((v[0].workload.as_str(), v[0].remaining), ("shop", 1));
+    assert_eq!((v[0].pair.workload.as_str(), v[0].remaining), ("shop", 1));
 
     // The next scan no longer sees the instance: nothing to flag. A
     // terminated instance does not count either.
@@ -543,11 +557,10 @@ async fn verification_flags_migrated_pairs_still_in_aws() {
     }
     let s2 = fixture("s2", vec![gone], vec![]);
     store.record_scan(&s2).await.unwrap();
-    store.group_scan("s2", &GroupingConfig::default()).await.unwrap();
+    store.group_scan(&"s2".into(), &GroupingConfig::default()).await.unwrap();
     store
         .set_pair_status(
-            "shop",
-            "dev",
+            &PairKey::new("shop", "dev"),
             Status::Migrated,
             Some(today),
             today,
@@ -555,7 +568,7 @@ async fn verification_flags_migrated_pairs_still_in_aws() {
         )
         .await
         .unwrap();
-    assert!(store.verify_migrated("s2").await.unwrap().is_empty());
+    assert!(store.verify_migrated(&"s2".into()).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -574,17 +587,22 @@ async fn two_pairs_cannot_be_agreed_on_one_day_at_one_per_day() {
     let today = date(2026, 10, 14);
     let day = Some(date(2026, 10, 20));
     store
-        .set_pair_status("shop", "dev", Status::Confirmed, day, today, None)
+        .set_pair_status(
+            &PairKey::new("shop", "dev"),
+            Status::Confirmed,
+            day,
+            today,
+            None,
+        )
         .await
         .unwrap();
     assert!(matches!(
-        store.set_pair_status("blog", "dev", Status::Confirmed, day, today, None).await,
+        store.set_pair_status(&PairKey::new("blog", "dev"), Status::Confirmed, day, today, None).await,
         Err(DbError::Invalid(msg)) if msg.contains("limit is 1 per day")
     ));
     store
         .set_pair_status(
-            "blog",
-            "dev",
+            &PairKey::new("blog", "dev"),
             Status::Confirmed,
             Some(date(2026, 10, 21)),
             today,
@@ -608,8 +626,9 @@ async fn senseless_status_changes_are_refused() {
     ))
     .await;
     let today = date(2026, 10, 14);
+    let prod = PairKey::new("shop", "prod");
     let status = |s: Status, d: Option<jiff::civil::Date>| {
-        store.set_pair_status("shop", "prod", s, d, today, None)
+        store.set_pair_status(&prod, s, d, today, None)
     };
     let refused =
         |r: Result<(), DbError>| matches!(r, Err(DbError::Invalid(_)));
@@ -627,7 +646,13 @@ async fn senseless_status_changes_are_refused() {
         Err(DbError::Invalid(msg)) if msg.contains("waits for shop / dev")
     ));
     store
-        .set_pair_status("shop", "dev", Status::Migrated, None, today, None)
+        .set_pair_status(
+            &PairKey::new("shop", "dev"),
+            Status::Migrated,
+            None,
+            today,
+            None,
+        )
         .await
         .unwrap();
     status(Status::Confirmed, Some(date(2026, 10, 20))).await.unwrap();
@@ -678,13 +703,18 @@ async fn the_event_log_rebuilds_the_plan() {
         })
         .await
         .unwrap();
-    store.set_pair_plan("shop", "prod", 2, 2, 1).await.unwrap();
+    store.set_pair_plan(&PairKey::new("shop", "prod"), 2, 2, 1).await.unwrap();
     store.set_wave(2, "later", None).await.unwrap();
-    store.add_dependency("shop", "prod", "shop", "dev").await.unwrap();
+    store
+        .add_dependency(
+            &PairKey::new("shop", "prod"),
+            &PairKey::new("shop", "dev"),
+        )
+        .await
+        .unwrap();
     store
         .set_pair_status(
-            "shop",
-            "dev",
+            &PairKey::new("shop", "dev"),
             Status::Confirmed,
             Some(today),
             today,
@@ -697,10 +727,10 @@ async fn the_event_log_rebuilds_the_plan() {
     // one event per change, each with the schedule version it made.
     let events = store.events().await.unwrap();
     assert_eq!(events.len(), 7);
-    assert!(events[0].event.describe().starts_with("rules: 1 per day"));
+    assert!(events[0].describe().starts_with("rules: 1 per day"));
     assert!(events[1..].iter().all(|e| e.version_id.is_some()));
     assert!(events[1..].iter().all(|e| e.ends.is_some()));
-    assert!(events[1].event.describe().starts_with("rules: 2 per day"));
+    assert!(events[1].describe().starts_with("rules: 2 per day"));
     let (_, before) =
         store.compute_schedule(today, Trigger::Command).await.unwrap();
     let (latest_id, _, latest) =
@@ -711,8 +741,7 @@ async fn the_event_log_rebuilds_the_plan() {
     // Dispositions, the default and merges are events too.
     store
         .set_disposition_with(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Disposition::Retire,
             DispositionSource::User,
             Some("unused"),
@@ -723,7 +752,7 @@ async fn the_event_log_rebuilds_the_plan() {
         .set_default_disposition(Disposition::Replatform, false)
         .await
         .unwrap();
-    store.merge_workload("shop-eu", "shop").await.unwrap();
+    store.merge_workload(&"shop-eu".into(), &"shop".into()).await.unwrap();
     let (_, before) =
         store.compute_schedule(today, Trigger::Command).await.unwrap();
     assert_eq!(before.slots.len(), 1, "retired prod left the calendar");
@@ -731,15 +760,16 @@ async fn the_event_log_rebuilds_the_plan() {
     // Wipe the projections and rebuild them from the log alone.
     let (_, after) = store.replay().await.unwrap();
     assert_eq!(
-        store.disposition_of("shop", "prod").await.unwrap(),
+        store.disposition_of(&PairKey::new("shop", "prod")).await.unwrap(),
         Some(Disposition::Retire)
     );
     assert_eq!(
         store.default_disposition().await.unwrap(),
         Disposition::Replatform
     );
-    assert_eq!(store.aliases().await.unwrap()["shop-eu"], "shop");
-    let history = store.disposition_history("shop", "prod").await.unwrap();
+    assert_eq!(store.folds().await.unwrap(), folds(&[("shop-eu", "shop")]));
+    let history =
+        store.disposition_history(&PairKey::new("shop", "prod")).await.unwrap();
     assert_eq!(history.last().unwrap().note.as_deref(), Some("unused"));
     assert!(
         store
@@ -747,14 +777,14 @@ async fn the_event_log_rebuilds_the_plan() {
             .await
             .unwrap()
             .iter()
-            .any(|e| e.event.describe() == "shop-eu is part of shop")
+            .any(|e| e.describe() == "shop-eu is part of shop")
     );
     assert_eq!(after.slots, before.slots);
     assert_eq!(store.global_rules().await.unwrap(), rules);
     assert_eq!(store.blackouts().await.unwrap().len(), 1);
     assert_eq!(store.waves().await.unwrap()[1].name, "later");
     assert_eq!(
-        store.pair_status("shop", "dev").await.unwrap().status,
+        store.pair_status(&PairKey::new("shop", "dev")).await.unwrap().status,
         Status::Confirmed
     );
     let m = store.metrics(today).await.unwrap();
@@ -803,8 +833,7 @@ async fn a_replay_that_fails_keeps_the_plan_it_had() {
     // An event no projection accepts, written past the checks, ahead
     // of a change the replay would otherwise wipe.
     let bad = PlanEvent::PairPlanSet {
-        workload: "shop".into(),
-        environment: "prod".into(),
+        pair: PairKey::new("shop", "prod"),
         wave: 0,
         duration_days: 1,
         weight: 1,
@@ -854,8 +883,7 @@ async fn reconfirming_frees_the_old_date_for_another_pair() {
 
     store
         .set_pair_status(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Status::Confirmed,
             Some(today),
             today,
@@ -869,8 +897,7 @@ async fn reconfirming_frees_the_old_date_for_another_pair() {
 
     store
         .set_pair_status(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Status::Confirmed,
             Some(date(2026, 10, 20)),
             today,
@@ -918,8 +945,7 @@ async fn schedule_round_trips_rules_status_and_versions() {
         .unwrap();
     store
         .set_pair_rule(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Some(&Weekdays::only([jiff::civil::Weekday::Saturday])),
             None,
             0,
@@ -940,8 +966,7 @@ async fn schedule_round_trips_rules_status_and_versions() {
     assert!(matches!(
         store
             .set_pair_status(
-                "shop",
-                "prod",
+                &PairKey::new("shop", "prod"),
                 Status::Confirmed,
                 Some(date(2026, 10, 1)),
                 today,
@@ -952,8 +977,7 @@ async fn schedule_round_trips_rules_status_and_versions() {
     ));
     store
         .set_pair_status(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Status::Confirmed,
             Some(date(2026, 10, 24)),
             today,
@@ -969,8 +993,7 @@ async fn schedule_round_trips_rules_status_and_versions() {
 
     store
         .set_pair_status(
-            "shop",
-            "dev",
+            &PairKey::new("shop", "dev"),
             Status::Migrated,
             Some(date(2026, 10, 14)),
             today,
@@ -984,13 +1007,13 @@ async fn schedule_round_trips_rules_status_and_versions() {
         .compute_schedule(date(2026, 10, 26), Trigger::Open)
         .await
         .unwrap();
-    assert_eq!(s3.expired, vec![precip_types::PairKey::new("shop", "prod")]);
+    assert_eq!(s3.expired, vec![PairKey::new("shop", "prod")]);
     assert_eq!(
-        store.pair_status("shop", "prod").await.unwrap().status,
+        store.pair_status(&PairKey::new("shop", "prod")).await.unwrap().status,
         Status::Missed
     );
     let events: Vec<&str> = store
-        .migration_events("shop", "prod")
+        .migration_events(&PairKey::new("shop", "prod"))
         .await
         .unwrap()
         .into_iter()
@@ -1028,8 +1051,7 @@ async fn schedule_round_trips_rules_status_and_versions() {
     let later = date(2026, 10, 26);
     store
         .set_pair_status(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Status::Confirmed,
             Some(date(2026, 10, 31)),
             later,
@@ -1039,8 +1061,7 @@ async fn schedule_round_trips_rules_status_and_versions() {
         .unwrap();
     store
         .set_pair_status(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Status::Confirmed,
             Some(date(2026, 11, 7)),
             later,
@@ -1048,10 +1069,10 @@ async fn schedule_round_trips_rules_status_and_versions() {
         )
         .await
         .unwrap();
-    let st = store.pair_status("shop", "prod").await.unwrap();
+    let st = store.pair_status(&PairKey::new("shop", "prod")).await.unwrap();
     assert_eq!(st.confirmed_date, Some(date(2026, 11, 7)));
     let events: Vec<&str> = store
-        .migration_events("shop", "prod")
+        .migration_events(&PairKey::new("shop", "prod"))
         .await
         .unwrap()
         .into_iter()
@@ -1060,8 +1081,7 @@ async fn schedule_round_trips_rules_status_and_versions() {
     assert_eq!(events, vec!["confirmed", "missed", "confirmed", "reconfirmed"]);
     store
         .set_pair_status(
-            "shop",
-            "prod",
+            &PairKey::new("shop", "prod"),
             Status::Migrated,
             Some(date(2026, 11, 7)),
             date(2026, 11, 8),
@@ -1097,11 +1117,11 @@ async fn merging_a_workload_applies_on_regroup() {
     ))
     .await;
     assert_eq!(find(&m, I1).pair.workload, "vouch-us");
-    store.merge_workload("vouch-us", "vouch").await.unwrap();
-    store.group_scan("s", &GroupingConfig::default()).await.unwrap();
-    let m = store.members("s").await.unwrap();
+    store.merge_workload(&"vouch-us".into(), &"vouch".into()).await.unwrap();
+    store.group_scan(&"s".into(), &GroupingConfig::default()).await.unwrap();
+    let m = store.members(&"s".into()).await.unwrap();
     assert!(m.iter().all(|x| x.pair.workload == "vouch"), "{m:?}");
-    assert_eq!(store.workload_summary("s").await.unwrap().len(), 1);
+    assert_eq!(store.workload_summary(&"s".into()).await.unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -1125,12 +1145,12 @@ async fn manual_override_by_arn_wins_and_regrouping_replaces_rows() {
     .execute(&store.pool)
     .await
     .unwrap();
-    store.group_scan("s", &GroupingConfig::default()).await.unwrap();
-    let m = store.members("s").await.unwrap();
+    store.group_scan(&"s".into(), &GroupingConfig::default()).await.unwrap();
+    let m = store.members(&"s".into()).await.unwrap();
     assert_eq!(m.len(), 1, "regrouping replaces, never duplicates");
     assert_eq!(
         (find(&m, I1).pair.workload.as_str(), find(&m, I1).signal),
-        ("legacy", precip_types::GroupingSignal::Override)
+        ("legacy", GroupingSignal::Override)
     );
 }
 
@@ -1142,12 +1162,11 @@ async fn pairs_get_the_default_disposition_and_can_be_changed() {
         vec![],
     ))
     .await;
-    let summary = store.workload_summary("s").await.unwrap();
+    let summary = store.workload_summary(&"s".into()).await.unwrap();
     assert_eq!(
         summary,
         vec![WorkloadSummary {
-            workload: "billing".into(),
-            environment: "prod".into(),
+            pair: PairKey::new("billing", "prod"),
             disposition: Disposition::Rehost,
             resources: 1,
             accounts: vec![ACCT.into()],
@@ -1156,11 +1175,14 @@ async fn pairs_get_the_default_disposition_and_can_be_changed() {
     );
 
     store
-        .set_disposition("billing", "prod", Disposition::Relocate)
+        .set_disposition(
+            &PairKey::new("billing", "prod"),
+            Disposition::Relocate,
+        )
         .await
         .unwrap();
     assert_eq!(
-        store.workload_summary("s").await.unwrap()[0].disposition,
+        store.workload_summary(&"s".into()).await.unwrap()[0].disposition,
         Disposition::Relocate
     );
 
@@ -1181,13 +1203,13 @@ async fn pairs_get_the_default_disposition_and_can_be_changed() {
         s
     };
     store.record_scan(&s2).await.unwrap();
-    store.group_scan("s2", &GroupingConfig::default()).await.unwrap();
-    let by_env: BTreeMap<String, Disposition> = store
-        .workload_summary("s2")
+    store.group_scan(&"s2".into(), &GroupingConfig::default()).await.unwrap();
+    let by_env: BTreeMap<EnvName, Disposition> = store
+        .workload_summary(&"s2".into())
         .await
         .unwrap()
         .into_iter()
-        .map(|x| (x.environment, x.disposition))
+        .map(|x| (x.pair.environment, x.disposition))
         .collect();
     assert_eq!(
         by_env["prod"],
@@ -1203,7 +1225,7 @@ async fn pairs_get_the_default_disposition_and_can_be_changed() {
     store.set_default_disposition(Disposition::Retain, true).await.unwrap();
     assert!(
         store
-            .workload_summary("s2")
+            .workload_summary(&"s2".into())
             .await
             .unwrap()
             .iter()
@@ -1272,7 +1294,7 @@ async fn a_scan_of_one_provider_keeps_the_other_providers_estate() {
     assert_eq!(history.len(), 1, "the AWS row is extended, not copied");
     assert_eq!((history[0].1, history[0].2), (1, 2));
     let d = store.diff_scans(1, 2).await.unwrap();
-    assert_eq!((d.added, d.removed), (vec![AZ_VM.to_string()], vec![]));
+    assert_eq!((d.added, d.removed), (vec![AZ_VM.into()], vec![]));
     let rels = store.live_relationships(2).await.unwrap();
     assert_eq!(rels.len(), 2, "relationships of both providers are live");
 }
@@ -1313,7 +1335,7 @@ async fn a_resource_leaves_only_when_its_own_provider_no_longer_sees_it() {
         .unwrap();
     assert_eq!(s4, ScanStats { seq: 4, unchanged: 1, ..Default::default() });
     let d = store.diff_scans(3, 4).await.unwrap();
-    assert_eq!(d.removed, vec![I2.to_string()], "only the AWS host left");
+    assert_eq!(d.removed, [I2], "only the AWS host left");
     assert_eq!(store.resource_count(4).await.unwrap(), 2);
     let scans = store.list_scans().await.unwrap();
     assert_eq!(
@@ -1424,7 +1446,7 @@ async fn two_versions_of_one_arn_at_a_scan_are_refused() {
     );
     let profile = BuiltinProfile::Gen1.profile().unwrap();
     assert!(
-        store.sizing_inputs("s2", &profile).await.is_err(),
+        store.sizing_inputs(&"s2".into(), &profile).await.is_err(),
         "sizing refuses to count the instance twice"
     );
 }
@@ -1467,7 +1489,7 @@ async fn a_scan_is_stored_and_grouped_together_or_not_at_all() {
         .await
         .unwrap();
     assert_eq!((stats.added, grouped.resources), (1, 1));
-    assert_eq!(store.members("s1").await.unwrap().len(), 1);
+    assert_eq!(store.members(&"s1".into()).await.unwrap().len(), 1);
 
     // With nowhere to put placements, grouping fails and takes the
     // scan's own rows back with it.
@@ -1496,7 +1518,7 @@ async fn sizing_refuses_a_scan_with_an_unplaced_instance() {
         .record_scan(&scan("s1", 1, vec![instance(I1, "m6i.large")]))
         .await
         .unwrap();
-    let err = store.sizing_inputs("s1", &profile).await.unwrap_err();
+    let err = store.sizing_inputs(&"s1".into(), &profile).await.unwrap_err();
     assert_eq!(
         err.to_string(),
         format!(
@@ -1504,8 +1526,8 @@ async fn sizing_refuses_a_scan_with_an_unplaced_instance() {
         )
     );
 
-    store.group_scan("s1", &GroupingConfig::default()).await.unwrap();
-    assert!(store.sizing_inputs("s1", &profile).await.is_ok());
+    store.group_scan(&"s1".into(), &GroupingConfig::default()).await.unwrap();
+    assert!(store.sizing_inputs(&"s1".into(), &profile).await.is_ok());
 }
 
 #[tokio::test]
@@ -1538,4 +1560,75 @@ async fn a_list_in_another_order_is_the_same_resource() {
         panic!("no load balancer");
     };
     assert_eq!(b.security_groups, ["sg-a", "sg-b"]);
+}
+
+/// The log is the source of truth and outlives the code that wrote it, so
+/// the stored form of every kind of event is pinned here.
+#[test]
+fn events_keep_the_json_they_have_always_had() {
+    for (stored, says) in [
+        (
+            r#"{"kind":"rules_set","per_day":1,"per_week":5,"per_month":20,"weekdays":"mon,tue","target_end":"2026-12-01","nonprod_before_prod":true}"#,
+            "rules: 1 per day, 5 per week, 20 per month, on mon,tue, done by 2026-12-01, non-prod first",
+        ),
+        (
+            r#"{"kind":"blackout_added","name":"freeze","start":"2026-12-20","end":"2027-01-05","workload":null,"environment":null}"#,
+            "freeze freeze from 2026-12-20 to 2027-01-05",
+        ),
+        (
+            r#"{"kind":"blackout_removed","name":"audit","start":"2026-12-20","end":"2027-01-05","workload":"shop","environment":"prod"}"#,
+            "freeze audit (2026-12-20 to 2027-01-05) removed for shop / prod",
+        ),
+        (
+            r#"{"kind":"pair_rule_set","workload":"shop","environment":"prod","weekdays":"","earliest":null,"priority":-3}"#,
+            "shop / prod: runs on the allowed days, priority -3",
+        ),
+        (
+            r#"{"kind":"pair_plan_set","workload":"shop","environment":"prod","wave":2,"duration_days":3,"weight":1}"#,
+            "shop / prod: wave 2, 3 day(s), weight 1",
+        ),
+        (
+            r#"{"kind":"wave_set","number":2,"name":"finance","target_end":null}"#,
+            "wave 2 named finance",
+        ),
+        (
+            r#"{"kind":"wave_removed","number":2}"#,
+            "wave 2 removed, its pairs back in wave 1",
+        ),
+        (
+            r#"{"kind":"dependency_added","workload":"shop","environment":"prod","on_workload":"erp","on_environment":"dev"}"#,
+            "shop / prod waits for erp / dev",
+        ),
+        (
+            r#"{"kind":"dependency_removed","workload":"shop","environment":"prod","on_workload":"erp","on_environment":"dev"}"#,
+            "shop / prod no longer waits for erp / dev",
+        ),
+        (
+            r#"{"kind":"status_changed","workload":"shop","environment":"prod","status":"confirmed","date":"2026-10-20","note":"ok"}"#,
+            "shop / prod: date agreed (2026-10-20), ok",
+        ),
+        (
+            r#"{"kind":"disposition_set","workload":"shop","environment":"prod","disposition":"retire","source":"user","note":null}"#,
+            "shop / prod: retire",
+        ),
+        (
+            r#"{"kind":"default_disposition_set","disposition":"rehost","apply_to_existing":false}"#,
+            "new pairs start as rehost",
+        ),
+        (
+            r#"{"kind":"workload_merged","alias":"shop-eu","into":"shop"}"#,
+            "shop-eu is part of shop",
+        ),
+    ] {
+        let event: PlanEvent = serde_json::from_str(stored).unwrap();
+        assert_eq!(serde_json::to_string(&event).unwrap(), stored);
+        let record = PlanEventRecord {
+            id: 1,
+            at: jiff::Timestamp::UNIX_EPOCH,
+            event,
+            version_id: None,
+            ends: None,
+        };
+        assert_eq!(record.describe(), says);
+    }
 }

@@ -46,27 +46,30 @@ fn run(
     resources: &[Resource],
     relationships: &[Relationship],
 ) -> Vec<WorkloadMember> {
-    run_with(resources, relationships, &BTreeMap::new(), &BTreeMap::new())
+    run_with(
+        resources,
+        relationships,
+        &BTreeMap::new(),
+        &WorkloadFolds::default(),
+    )
 }
 
 fn run_with(
     resources: &[Resource],
     relationships: &[Relationship],
     overrides: &BTreeMap<Arn, PairKey>,
-    aliases: &BTreeMap<WorkloadName, WorkloadName>,
+    folds: &WorkloadFolds,
 ) -> Vec<WorkloadMember> {
-    let resources = precip_types::resource_map(resources.iter().cloned())
+    let resources = ResourceMap::unique(resources.iter().cloned())
         .expect("fixture ARNs are unique");
     let relationships = relationships.iter().cloned().collect();
-    let mut members: Vec<WorkloadMember> = group(
-        &Input {
-            resources: &resources,
-            relationships: &relationships,
-            overrides,
-            aliases,
-        },
-        &GroupingConfig::default(),
-    )
+    let mut members: Vec<WorkloadMember> = Input {
+        resources: &resources,
+        relationships: &relationships,
+        overrides,
+        folds,
+    }
+    .group(&GroupingConfig::default())
     .expect("each resource is placed once")
     .into_iter()
     .collect();
@@ -429,7 +432,7 @@ fn manual_override_by_arn_wins() {
         &[inst("i-1", &[(OVERRIDE_TAG, "x")])],
         &[],
         &overrides,
-        &BTreeMap::new(),
+        &WorkloadFolds::default(),
     );
     assert_eq!(
         wl(&m, I1),
@@ -440,7 +443,7 @@ fn manual_override_by_arn_wins() {
 #[test]
 fn aliases_merge_workloads_after_placement() {
     let asg = "arn:aws:autoscaling:us-east-1:1:autoScalingGroup:x:autoScalingGroupName/vouch-us-prod";
-    let aliases = BTreeMap::from([(
+    let folds = WorkloadFolds::from_iter([(
         WorkloadName::from("vouch-us"),
         WorkloadName::from("vouch"),
     )]);
@@ -457,7 +460,7 @@ fn aliases_merge_workloads_after_placement() {
         ],
         &[rel(I1, Edge::MemberOfScaleGroup, asg)],
         &BTreeMap::new(),
-        &aliases,
+        &folds,
     );
     assert_eq!((wl(&m, I1).0, wl(&m, I1).1), ("vouch".into(), "prod".into()));
     assert_eq!((wl(&m, I2).0, wl(&m, I2).1), ("vouch".into(), "prod".into()));
@@ -470,7 +473,7 @@ fn aliases_merge_workloads_after_placement() {
 
 #[test]
 fn folds_are_followed_to_the_last_workload() {
-    let aliases = BTreeMap::from([
+    let folds = WorkloadFolds::from_iter([
         (WorkloadName::from("shop-eu"), WorkloadName::from("shop-emea")),
         (WorkloadName::from("shop-emea"), WorkloadName::from("shop")),
     ]);
@@ -478,7 +481,7 @@ fn folds_are_followed_to_the_last_workload() {
         &[inst("i-1", &[("app", "shop-eu"), ("env", "prod")])],
         &[],
         &BTreeMap::new(),
-        &aliases,
+        &folds,
     );
     assert_eq!((wl(&m, I1).0, wl(&m, I1).1), ("shop".into(), "prod".into()));
 }

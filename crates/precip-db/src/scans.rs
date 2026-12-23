@@ -7,8 +7,13 @@ use crate::schema::{
 };
 use crate::workloads::GroupStats;
 use crate::{DbError, Store};
-use precip_types::scan::{Relationship, Resource, TargetStatus};
-use precip_types::{GroupingConfig, Provider, ResourceMap, Scan};
+#[cfg(test)]
+use precip_types::Arn;
+use precip_types::scan::{Relationship, Resource};
+use precip_types::{
+    AccountId, GroupingConfig, Provider, ResourceKind, ResourceMap, Scan,
+    ScanId,
+};
 use sea_query::{Expr, ExprTrait, Func, OnConflict, Order, Query};
 use sha2::{Digest, Sha256};
 use sqlx::Row;
@@ -36,7 +41,7 @@ pub struct ScanStats {
 /// One row of `scans`.
 #[derive(Debug, Clone)]
 pub struct ScanSummary {
-    pub id: String,
+    pub id: ScanId,
     pub seq: i64,
     pub provider: Provider,
     pub started: jiff::Timestamp,
@@ -47,19 +52,28 @@ pub struct ScanSummary {
 /// Counts for the overview screen at one scan.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Overview {
-    pub by_kind: BTreeMap<String, i64>,
+    /// Resources of each kind present, in order of the kinds' names.
+    pub by_kind: Vec<(ResourceKind, i64)>,
     /// Accounts with at least one non-account resource.
     pub accounts: i64,
     pub regions: i64,
 }
 
+impl Overview {
+    /// How many resources of `kind` the scan has.
+    pub fn count(&self, kind: ResourceKind) -> i64 {
+        self.by_kind.iter().find(|(k, _)| *k == kind).map_or(0, |(_, n)| *n)
+    }
+}
+
 /// Resources that appeared, disappeared or changed between two scans.
+#[cfg(test)]
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ScanDiff {
-    pub added: Vec<String>,
-    pub removed: Vec<String>,
+pub(crate) struct ScanDiff {
+    pub added: Vec<Arn>,
+    pub removed: Vec<Arn>,
     /// Present in both scans with a different content hash.
-    pub changed: Vec<String>,
+    pub changed: Vec<Arn>,
 }
 
 /// SHA-256 over the canonical JSON of tags and the stored body.
@@ -137,7 +151,7 @@ impl Store {
                 Scans::Caller,
             ])
             .values_panic([
-                scan.id.clone().into(),
+                scan.id.as_str().into(),
                 Expr::from(
                     Query::select()
                         .expr(
@@ -169,12 +183,6 @@ impl Store {
         .try_get("seq")?;
 
         for t in &scan.targets {
-            let (status, error) = match &t.status {
-                TargetStatus::Scanned => ("scanned", None),
-                TargetStatus::Empty => ("empty", None),
-                TargetStatus::Partial(e) => ("partial", Some(e.clone())),
-                TargetStatus::Failed(e) => ("failed", Some(e.clone())),
-            };
             (Query::insert()
                 .into_table(ScanTargets::Table)
                 .columns([
@@ -185,11 +193,11 @@ impl Store {
                     ScanTargets::Error,
                 ])
                 .values_panic([
-                    scan.id.clone().into(),
+                    scan.id.as_str().into(),
                     t.account_id.as_str().into(),
                     t.region.as_str().into(),
-                    status.into(),
-                    error.into(),
+                    t.status.as_str().into(),
+                    t.status.error().into(),
                 ]))
             .bound()
             .execute(&mut *tx)
@@ -473,7 +481,7 @@ impl Store {
             .map(|row| {
                 let finished: Option<String> = row.try_get("finished")?;
                 Ok(ScanSummary {
-                    id: row.try_get("id")?,
+                    id: row.parsed("id")?,
                     seq: row.try_get("seq")?,
                     provider: row.parsed("provider")?,
                     started: row.parsed("started")?,
@@ -485,10 +493,11 @@ impl Store {
     }
 
     /// Content hash of every resource present at scan `seq`.
-    pub(crate) async fn resources_at(
+    #[cfg(test)]
+    async fn resources_at(
         &self,
         seq: i64,
-    ) -> Result<BTreeMap<String, String>, DbError> {
+    ) -> Result<BTreeMap<Arn, String>, DbError> {
         let rows = (Query::select()
             .columns([ResourceVersions::Arn, ResourceVersions::ContentHash])
             .from(ResourceVersions::Table)
@@ -498,12 +507,13 @@ impl Store {
         .fetch_all(&self.pool)
         .await?;
         rows.into_iter()
-            .map(|row| Ok((row.try_get("arn")?, row.try_get("content_hash")?)))
+            .map(|row| Ok((row.parsed("arn")?, row.try_get("content_hash")?)))
             .collect()
     }
 
     /// Compare an earlier scan with a later one by ARN.
-    pub async fn diff_scans(
+    #[cfg(test)]
+    pub(crate) async fn diff_scans(
         &self,
         earlier: i64,
         later: i64,
@@ -560,13 +570,10 @@ impl Store {
         .bound()
         .fetch_all(&self.pool)
         .await?;
-        let mut by_kind = BTreeMap::new();
-        for row in rows {
-            by_kind.insert(
-                row.try_get::<String, _>("kind")?,
-                row.try_get::<i64, _>("n")?,
-            );
-        }
+        let by_kind = rows
+            .iter()
+            .map(|row| Ok((row.parsed("kind")?, row.try_get("n")?)))
+            .collect::<Result<_, DbError>>()?;
 
         let row = (Query::select()
             .expr_as(
@@ -580,7 +587,10 @@ impl Store {
             .from(ResourceVersions::Table)
             .and_where(Expr::col(ResourceVersions::FirstSeenSeq).lte(seq))
             .and_where(Expr::col(ResourceVersions::LastSeenSeq).gte(seq))
-            .and_where(Expr::col(ResourceVersions::Kind).ne("account")))
+            .and_where(
+                Expr::col(ResourceVersions::Kind)
+                    .ne(ResourceKind::Account.as_str()),
+            ))
         .bound()
         .fetch_one(&self.pool)
         .await?;
@@ -595,11 +605,14 @@ impl Store {
     pub async fn account_names(
         &self,
         seq: i64,
-    ) -> Result<BTreeMap<String, String>, DbError> {
+    ) -> Result<BTreeMap<AccountId, String>, DbError> {
         let rows = (Query::select()
             .columns([ResourceVersions::AccountId, ResourceVersions::Body])
             .from(ResourceVersions::Table)
-            .and_where(Expr::col(ResourceVersions::Kind).eq("account"))
+            .and_where(
+                Expr::col(ResourceVersions::Kind)
+                    .eq(ResourceKind::Account.as_str()),
+            )
             .and_where(Expr::col(ResourceVersions::FirstSeenSeq).lte(seq))
             .and_where(Expr::col(ResourceVersions::LastSeenSeq).gte(seq)))
         .bound()
@@ -607,7 +620,7 @@ impl Store {
         .await?;
         let mut names = BTreeMap::new();
         for row in rows {
-            let id: String = row.try_get("account_id")?;
+            let id: AccountId = row.parsed("account_id")?;
             let body: serde_json::Value =
                 serde_json::from_str(&row.try_get::<String, _>("body")?)?;
             if let Some(name) = body.get("name").and_then(|v| v.as_str()) {
@@ -619,7 +632,8 @@ impl Store {
 
     /// Every version of one resource, oldest first, as (version,
     /// first_seen_seq, last_seen_seq, body).
-    pub async fn history(
+    #[cfg(test)]
+    pub(crate) async fn history(
         &self,
         arn: &str,
     ) -> Result<Vec<(i64, i64, i64, serde_json::Value)>, DbError> {
@@ -679,7 +693,7 @@ impl Store {
         .bound()
         .fetch_all(&mut *conn)
         .await?;
-        let mut resources = ResourceMap::new();
+        let mut resources = ResourceMap::default();
         for row in rows {
             let tags: String = row.try_get("tags")?;
             let body: String = row.try_get("body")?;
@@ -693,10 +707,10 @@ impl Store {
                     serde_json::from_str(&body)?,
                 )?,
             };
-            resources.insert_unique(resource).map_err(|e| {
+            resources.insert(resource).map_err(|e| {
                 DbError::Invalid(format!(
                     "resource {} has more than one version at scan #{seq}",
-                    e.new_item().arn
+                    e.arn
                 ))
             })?;
         }
@@ -731,10 +745,9 @@ impl Store {
         .await?;
         let mut relationships = BTreeSet::new();
         for row in rows {
-            let edge: String = row.try_get("edge")?;
             let rel = Relationship {
                 from_arn: row.parsed("from_arn")?,
-                edge: edge.parse()?,
+                edge: row.parsed("edge")?,
                 to_arn: row.parsed("to_arn")?,
             };
             if let Some(repeat) = relationships.replace(rel) {
@@ -747,19 +760,22 @@ impl Store {
         Ok(relationships)
     }
 
-    pub(crate) async fn seq_of(&self, scan_id: &str) -> Result<i64, DbError> {
+    pub(crate) async fn seq_of(
+        &self,
+        scan_id: &ScanId,
+    ) -> Result<i64, DbError> {
         let mut conn = self.pool.acquire().await?;
         Self::seq_of_in(&mut conn, scan_id).await
     }
 
     pub(crate) async fn seq_of_in(
         conn: &mut SqliteConnection,
-        scan_id: &str,
+        scan_id: &ScanId,
     ) -> Result<i64, DbError> {
         let row = (Query::select()
             .column(Scans::Seq)
             .from(Scans::Table)
-            .and_where(Expr::col(Scans::Id).eq(scan_id)))
+            .and_where(Expr::col(Scans::Id).eq(scan_id.as_str())))
         .bound()
         .fetch_one(&mut *conn)
         .await?;

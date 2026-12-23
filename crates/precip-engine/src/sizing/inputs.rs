@@ -418,196 +418,208 @@ fn is_stopped(state: Option<&str>) -> bool {
     })
 }
 
-/// The instances of one scan as sizing sees them, with their type and
-/// volume data resolved and fit assessed against `profile`, and what is
-/// left out of the count. Every instance must be placed: one that is not
-/// is an error, never a smaller total.
-pub fn sizing_inputs(
-    resources: &ResourceMap,
-    relationships: &BTreeSet<Relationship>,
-    members: &MemberMap,
-    dispositions: &BTreeMap<PairKey, Disposition>,
-    profile: &Profile,
-) -> Result<SizingInputs, Unplaced> {
-    // Instance types by (region, name).
-    let mut types: HashMap<(&str, &str), &body::InstanceType> = HashMap::new();
-    for r in resources {
-        if let Body::InstanceType(t) = &r.body {
-            types.insert((r.region.as_str(), t.name.as_str()), t);
+impl SizingInputs {
+    /// The instances of one scan as sizing sees them, with their type and
+    /// volume data resolved and fit assessed against `profile`, and what is
+    /// left out of the count. Every instance must be placed: one that is not
+    /// is an error, never a smaller total.
+    pub fn new(
+        resources: &ResourceMap,
+        relationships: &BTreeSet<Relationship>,
+        members: &MemberMap,
+        dispositions: &BTreeMap<PairKey, Disposition>,
+        profile: &Profile,
+    ) -> Result<Self, Unplaced> {
+        // Instance types by (region, name).
+        let mut types: HashMap<(&str, &str), &body::InstanceType> =
+            HashMap::new();
+        for r in resources {
+            if let Body::InstanceType(t) = &r.body {
+                types.insert((r.region.as_str(), t.name.as_str()), t);
+            }
         }
-    }
 
-    // Volumes attached to each instance.
-    let mut volumes: HashMap<&str, Vec<&body::Volume>> = HashMap::new();
-    let mut attached: BTreeSet<&str> = BTreeSet::new();
-    for rel in relationships.iter().filter(|r| r.edge == Edge::AttachedTo) {
-        let Some(Body::Volume(v)) =
-            resources.get(rel.from_arn.as_str()).map(|r| &r.body)
-        else {
-            continue;
+        // Volumes attached to each instance.
+        let mut volumes: HashMap<&str, Vec<&body::Volume>> = HashMap::new();
+        let mut attached: BTreeSet<&str> = BTreeSet::new();
+        for rel in relationships.iter().filter(|r| r.edge == Edge::AttachedTo) {
+            let Some(Body::Volume(v)) =
+                resources.get(rel.from_arn.as_str()).map(|r| &r.body)
+            else {
+                continue;
+            };
+            if let Some(Body::Instance(_)) =
+                resources.get(rel.to_arn.as_str()).map(|r| &r.body)
+            {
+                volumes.entry(rel.to_arn.as_str()).or_default().push(v);
+                attached.insert(rel.from_arn.as_str());
+            }
+        }
+
+        let disposition_of = |arn: &str| {
+            members.get(arn).and_then(|m| dispositions.get(&m.pair).copied())
         };
-        if let Some(Body::Instance(_)) =
-            resources.get(rel.to_arn.as_str()).map(|r| &r.body)
-        {
-            volumes.entry(rel.to_arn.as_str()).or_default().push(v);
-            attached.insert(rel.from_arn.as_str());
-        }
-    }
 
-    let disposition_of = |arn: &str| {
-        members.get(arn).and_then(|m| dispositions.get(&m.pair).copied())
-    };
-
-    let mut out = Vec::new();
-    let mut not_sized: BTreeMap<Disposition, (BTreeSet<&PairKey>, NotSized)> =
-        BTreeMap::new();
-    let mut not_counted = NotCounted::default();
-    for r in resources {
-        if let Body::Volume(v) = &r.body
+        let mut out = Vec::new();
+        let mut not_sized: BTreeMap<
+            Disposition,
+            (BTreeSet<&PairKey>, NotSized),
+        > = BTreeMap::new();
+        let mut not_counted = NotCounted::default();
+        for r in resources {
+            if let Body::Volume(v) = &r.body
             && !attached.contains(r.arn.as_str())
             // Grouping places a volume through its instance, so one that
             // is attached to nothing usually has no workload. Leave it
             // out only when a strategy that is not sized claims it.
             && disposition_of(r.arn.as_str()).is_none_or(|d| d.is_sized())
-        {
-            not_counted.unattached_volumes += 1;
-            not_counted.unattached_gib +=
-                v.size_gib.and_then(|g| u64::try_from(g).ok()).unwrap_or(0);
-        }
-        if let Body::ManagedService(m) = &r.body
-            && disposition_of(r.arn.as_str()).is_some_and(|d| d.is_sized())
-        {
-            *not_counted
-                .managed_services
-                .entry(m.service.as_str().to_string())
-                .or_default() += 1;
-            if let body::Service::Database {
-                allocated_storage_gib: Some(gib),
-                ..
-            } = &m.service
             {
-                not_counted.managed_database_gib +=
-                    u64::try_from(*gib).unwrap_or(0);
+                not_counted.unattached_volumes += 1;
+                not_counted.unattached_gib +=
+                    v.size_gib.and_then(|g| u64::try_from(g).ok()).unwrap_or(0);
             }
-        }
-        let Body::Instance(inst) = &r.body else { continue };
-        let Some(m) = members.get(r.arn.as_str()) else {
-            return Err(Unplaced(r.arn.clone()));
-        };
-        let Some(disposition) = dispositions.get(&m.pair).copied() else {
-            continue;
-        };
-        let instance_type = inst.instance_type.as_deref().unwrap_or("unknown");
-        let ty = types.get(&(r.region.as_str(), instance_type)).copied();
-        let vcpus = ty
-            .and_then(|t| t.vcpus)
-            .and_then(|v| u32::try_from(v).ok())
-            .unwrap_or(0);
-        let memory_gib = ty
-            .and_then(|t| t.memory_mib)
-            .and_then(|mib| u64::try_from(mib).ok())
-            .map_or(0, |mib| mib.div_ceil(1024));
-        let vols =
-            volumes.get(r.arn.as_str()).map(Vec::as_slice).unwrap_or_default();
-        let sizes: Vec<u64> = vols
-            .iter()
-            .filter_map(|v| v.size_gib.and_then(|g| u64::try_from(g).ok()))
-            .collect();
-        let disk_gib: u64 = sizes.iter().sum();
-        let largest_volume_gib = sizes.iter().copied().max().unwrap_or(0);
-        let volume_count = u32::try_from(vols.len()).unwrap_or(u32::MAX);
-        if !disposition.is_sized() {
-            let (pairs, total) =
-                not_sized.entry(disposition).or_insert_with(|| {
-                    (
-                        BTreeSet::new(),
-                        NotSized {
-                            disposition,
-                            pairs: 0,
-                            instances: 0,
-                            vcpus: 0,
-                            memory_gib: 0,
-                            disk_gib: 0,
-                        },
-                    )
+            if let Body::ManagedService(m) = &r.body
+                && disposition_of(r.arn.as_str()).is_some_and(|d| d.is_sized())
+            {
+                *not_counted
+                    .managed_services
+                    .entry(m.service.as_str().to_string())
+                    .or_default() += 1;
+                if let body::Service::Database {
+                    allocated_storage_gib: Some(gib),
+                    ..
+                } = &m.service
+                {
+                    not_counted.managed_database_gib +=
+                        u64::try_from(*gib).unwrap_or(0);
+                }
+            }
+            let Body::Instance(inst) = &r.body else { continue };
+            let Some(m) = members.get(r.arn.as_str()) else {
+                return Err(Unplaced(r.arn.clone()));
+            };
+            let Some(disposition) = dispositions.get(&m.pair).copied() else {
+                continue;
+            };
+            let instance_type =
+                inst.instance_type.as_deref().unwrap_or("unknown");
+            let ty = types.get(&(r.region.as_str(), instance_type)).copied();
+            let vcpus = ty
+                .and_then(|t| t.vcpus)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let memory_gib = ty
+                .and_then(|t| t.memory_mib)
+                .and_then(|mib| u64::try_from(mib).ok())
+                .map_or(0, |mib| mib.div_ceil(1024));
+            let vols = volumes
+                .get(r.arn.as_str())
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let sizes: Vec<u64> = vols
+                .iter()
+                .filter_map(|v| v.size_gib.and_then(|g| u64::try_from(g).ok()))
+                .collect();
+            let disk_gib: u64 = sizes.iter().sum();
+            let largest_volume_gib = sizes.iter().copied().max().unwrap_or(0);
+            let volume_count = u32::try_from(vols.len()).unwrap_or(u32::MAX);
+            if !disposition.is_sized() {
+                let (pairs, total) =
+                    not_sized.entry(disposition).or_insert_with(|| {
+                        (
+                            BTreeSet::new(),
+                            NotSized {
+                                disposition,
+                                pairs: 0,
+                                instances: 0,
+                                vcpus: 0,
+                                memory_gib: 0,
+                                disk_gib: 0,
+                            },
+                        )
+                    });
+                pairs.insert(&m.pair);
+                total.pairs = pairs.len();
+                total.instances += 1;
+                total.vcpus += u64::from(vcpus);
+                total.memory_gib += memory_gib;
+                total.disk_gib += disk_gib;
+                continue;
+            }
+            not_counted.volumes_without_size += vols.len() - sizes.len();
+            if inst.local_disk_count > 0 {
+                not_counted.instance_store_disks += inst.local_disk_count;
+                not_counted.instance_store_instances += 1;
+            }
+            // Azure VMs do not record an architecture; their size does.
+            let only_type_arch = ty
+                .and_then(|t| t.architectures.as_deref())
+                .and_then(|a| match a {
+                    [one] => Some(one.as_str()),
+                    [] | [_, _, ..] => None,
                 });
-            pairs.insert(&m.pair);
-            total.pairs = pairs.len();
-            total.instances += 1;
-            total.vcpus += u64::from(vcpus);
-            total.memory_gib += memory_gib;
-            total.disk_gib += disk_gib;
-            continue;
-        }
-        not_counted.volumes_without_size += vols.len() - sizes.len();
-        if inst.local_disk_count > 0 {
-            not_counted.instance_store_disks += inst.local_disk_count;
-            not_counted.instance_store_instances += 1;
-        }
-        // Azure VMs do not record an architecture; their size does.
-        let only_type_arch =
-            ty.and_then(|t| t.architectures.as_deref()).and_then(|a| match a {
-                [one] => Some(one.as_str()),
-                [] | [_, _, ..] => None,
+            let architecture = Architecture::from(
+                inst.architecture
+                    .as_deref()
+                    .or(only_type_arch)
+                    .unwrap_or("unknown"),
+            );
+
+            let Assessment { fit, findings } = FitInput {
+                architecture: &architecture,
+                vcpus,
+                memory_gib,
+                volumes: volume_count,
+                largest_volume_gib,
+                instance_store_volumes: inst.local_disk_count,
+                nics: inst.network_interface_count,
+                boot_mode: inst.boot_mode.as_deref().map(BootMode::from),
+                platform: inst.platform.as_deref().map(Platform::from),
+                bare_metal: ty.and_then(|t| t.bare_metal).unwrap_or(false),
+                gpus: ty.map_or(0, |t| t.gpus),
+                accelerators: ty.map_or(0, |t| t.accelerators),
+                type_known: ty.is_some(),
+            }
+            .assess(profile, disposition);
+
+            out.push(SizedInstance {
+                arn: r.arn.clone(),
+                name: r
+                    .tags
+                    .get("Name")
+                    .map(String::as_str)
+                    .or(inst.name.as_deref())
+                    .unwrap_or(r.arn.as_str())
+                    .to_string(),
+                pair: m.pair.clone(),
+                disposition,
+                account_id: r.account_id.clone(),
+                region: r.region.clone(),
+                instance_type: instance_type.to_string(),
+                architecture,
+                vcpus,
+                memory_gib,
+                disk_gib,
+                volumes: volume_count,
+                largest_volume_gib,
+                stopped: is_stopped(inst.state.as_deref()),
+                fit,
+                findings,
             });
-        let architecture = Architecture::from(
-            inst.architecture
-                .as_deref()
-                .or(only_type_arch)
-                .unwrap_or("unknown"),
-        );
-
-        let Assessment { fit, findings } = FitInput {
-            architecture: &architecture,
-            vcpus,
-            memory_gib,
-            volumes: volume_count,
-            largest_volume_gib,
-            instance_store_volumes: inst.local_disk_count,
-            nics: inst.network_interface_count,
-            boot_mode: inst.boot_mode.as_deref().map(BootMode::from),
-            platform: inst.platform.as_deref().map(Platform::from),
-            bare_metal: ty.and_then(|t| t.bare_metal).unwrap_or(false),
-            gpus: ty.map_or(0, |t| t.gpus),
-            accelerators: ty.map_or(0, |t| t.accelerators),
-            type_known: ty.is_some(),
         }
-        .assess(profile, disposition);
-
-        out.push(SizedInstance {
-            arn: r.arn.clone(),
-            name: r
-                .tags
-                .get("Name")
-                .map(String::as_str)
-                .or(inst.name.as_deref())
-                .unwrap_or(r.arn.as_str())
-                .to_string(),
-            pair: m.pair.clone(),
-            disposition,
-            account_id: r.account_id.clone(),
-            region: r.region.clone(),
-            instance_type: instance_type.to_string(),
-            architecture,
-            vcpus,
-            memory_gib,
-            disk_gib,
-            volumes: volume_count,
-            largest_volume_gib,
-            stopped: is_stopped(inst.state.as_deref()),
-            fit,
-            findings,
+        // Names repeat, so the ARN settles the order.
+        out.sort_by(|a, b| {
+            (&a.pair, &a.name, &a.arn).cmp(&(&b.pair, &b.name, &b.arn))
         });
+        Ok(SizingInputs {
+            instances: out,
+            not_sized: not_sized
+                .into_values()
+                .map(|(_, total)| total)
+                .collect(),
+            not_counted,
+        })
     }
-    // Names repeat, so the ARN settles the order.
-    out.sort_by(|a, b| {
-        (&a.pair, &a.name, &a.arn).cmp(&(&b.pair, &b.name, &b.arn))
-    });
-    Ok(SizingInputs {
-        instances: out,
-        not_sized: not_sized.into_values().map(|(_, total)| total).collect(),
-        not_counted,
-    })
 }
 
 /// What fit assessment looks at.
@@ -872,7 +884,7 @@ mod tests {
             environment: EnvName::from("prod"),
         };
         let sized = |arches: serde_json::Value| {
-            let resources = precip_types::resource_map([
+            let resources = ResourceMap::unique([
                 res(
                     "vm",
                     ResourceKind::Instance,
@@ -887,7 +899,7 @@ mod tests {
                 ),
             ])
             .unwrap();
-            let members = precip_types::member_map([WorkloadMember {
+            let members = MemberMap::unique([WorkloadMember {
                 arn: "vm".into(),
                 pair: pair.clone(),
                 signal: GroupingSignal::Tag,
@@ -895,7 +907,7 @@ mod tests {
             .unwrap();
             let dispositions =
                 BTreeMap::from([(pair.clone(), Disposition::Rehost)]);
-            sizing_inputs(
+            SizingInputs::new(
                 &resources,
                 &BTreeSet::new(),
                 &members,
@@ -955,7 +967,7 @@ mod tests {
                 serde_json::json!({"size_gib": size}),
             )
         };
-        let resources = precip_types::resource_map([
+        let resources = ResourceMap::unique([
             res(
                 "type",
                 ResourceKind::InstanceType,
@@ -997,7 +1009,7 @@ mod tests {
             pair: pair(workload),
             signal: GroupingSignal::Tag,
         };
-        let members = precip_types::member_map([
+        let members = MemberMap::unique([
             place("shop-a", "shop"),
             place("shop-b", "shop"),
             place("vol-attached", "shop"),
@@ -1013,7 +1025,7 @@ mod tests {
             (pair("shop"), Disposition::Rehost),
             (pair("old"), Disposition::Retire),
         ]);
-        let inputs = sizing_inputs(
+        let inputs = SizingInputs::new(
             &resources,
             &relationships,
             &members,

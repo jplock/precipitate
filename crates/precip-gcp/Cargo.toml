@@ -20,7 +20,6 @@ serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
-uuid = { workspace = true, features = ["std", "v7"] }
 
 [dev-dependencies]
 precip-collect = { workspace = true, features = ["fake"] }

@@ -12,9 +12,11 @@ mod schedule;
 mod sizing;
 mod ui;
 mod workloads;
-pub mod workspace;
+mod workspace;
 
-use camino::Utf8PathBuf;
+pub use workspace::{WorkspaceDir, WorkspaceEntry};
+
+pub use camino::Utf8PathBuf;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode,
     KeyEventKind, MouseButton, MouseEventKind,
@@ -24,12 +26,11 @@ use precip_db::{
 };
 use precip_engine::sizing::Sizing;
 use precip_engine::sizing::profiles::BuiltinProfile;
-use precip_types::{ScanEvent, WorkloadName};
+use precip_types::{AccountId, ScanEvent, WorkloadFolds};
 use ratatui::DefaultTerminal;
 use ratatui::widgets::ListState;
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{Duration, Instant};
-use workspace::{WorkspaceDir, WorkspaceEntry};
 
 pub(crate) use editors::{
     DependsPicker, Fields, HolidayPicker, PairEditor, PairRow, RuleRow,
@@ -76,7 +77,7 @@ pub struct Context {
 }
 
 /// The first screen: pick a workspace or create one.
-pub struct Picker {
+pub(crate) struct Picker {
     pub dir: WorkspaceDir,
     pub entries: Vec<WorkspaceEntry>,
     pub state: ListState,
@@ -94,18 +95,18 @@ impl Picker {
     }
 
     /// Rows are the existing workspaces followed by "create new".
-    pub fn row_count(&self) -> usize {
+    pub(crate) fn row_count(&self) -> usize {
         self.entries.len() + 1
     }
 }
 
-pub enum Screen {
+pub(crate) enum Screen {
     Picker(Picker),
     Main,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Tab {
+pub(crate) enum Tab {
     Overview,
     Workloads,
     Sizing,
@@ -115,7 +116,7 @@ pub enum Tab {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 6] = [
+    pub(crate) const ALL: [Tab; 6] = [
         Tab::Overview,
         Tab::Workloads,
         Tab::Sizing,
@@ -124,7 +125,7 @@ impl Tab {
         Tab::Accounts,
     ];
 
-    pub fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Tab::Overview => "Overview",
             Tab::Workloads => "Workloads",
@@ -139,18 +140,18 @@ impl Tab {
         Tab::ALL.iter().position(|t| *t == self).unwrap_or(0)
     }
 
-    pub fn next(self) -> Tab {
+    pub(crate) fn next(self) -> Tab {
         Tab::ALL[(self.index() + 1) % Tab::ALL.len()]
     }
 
-    pub fn previous(self) -> Tab {
+    pub(crate) fn previous(self) -> Tab {
         Tab::ALL[(self.index() + Tab::ALL.len() - 1) % Tab::ALL.len()]
     }
 }
 
 /// One line in the activity feed.
 #[derive(Debug, Clone)]
-pub struct Activity {
+pub(crate) struct Activity {
     pub at: Instant,
     pub text: String,
 }
@@ -163,9 +164,9 @@ pub struct App {
     pub(crate) overview: Option<Overview>,
     pub(crate) workloads: Vec<WorkloadSummary>,
     /// Workload names folded into another workload.
-    pub(crate) folds: BTreeMap<WorkloadName, WorkloadName>,
+    pub(crate) folds: WorkloadFolds,
     /// Account id to name, from the latest scan.
-    pub(crate) account_names: BTreeMap<String, String>,
+    pub(crate) account_names: BTreeMap<AccountId, String>,
     pub(crate) workload_selected: ratatui::widgets::TableState,
     /// The expanded pair's resources, when a workload is open.
     pub(crate) expanded: Option<Expanded>,
@@ -201,7 +202,7 @@ impl App {
             scans: Vec::new(),
             overview: None,
             workloads: Vec::new(),
-            folds: BTreeMap::new(),
+            folds: WorkloadFolds::default(),
             account_names: BTreeMap::new(),
             workload_selected: ratatui::widgets::TableState::default(),
             expanded: None,
@@ -276,7 +277,7 @@ impl App {
             Some(s) => rt.block_on(store.workload_summary(&s.id))?,
             None => Vec::new(),
         };
-        self.folds = rt.block_on(store.aliases())?;
+        self.folds = rt.block_on(store.folds())?;
         self.account_names = match self.scans.first() {
             Some(s) => rt.block_on(store.account_names(s.seq))?,
             None => BTreeMap::new(),
@@ -322,8 +323,6 @@ impl App {
         Ok(())
     }
 
-    /// A session left open past midnight computes the new day's
-    /// schedule, so expired confirmations and today's row stay right.
     /// Up and down move the selection of the tab on screen. Tabs
     /// without a list ignore them.
     fn move_selection(&mut self, delta: i8) {
@@ -346,6 +345,8 @@ impl App {
         }
     }
 
+    /// A session left open past midnight computes the new day's
+    /// schedule, so expired confirmations and today's row stay right.
     fn refresh_on_new_day(&mut self) -> Result<(), TuiError> {
         let today = jiff::ZonedDateTime::now().date();
         if self.schedule.as_ref().is_some_and(|v| v.today != today) {
@@ -582,7 +583,7 @@ impl App {
     }
 
     /// `name (id)` when the name is known, else the id.
-    pub(crate) fn account_label(&self, id: &str) -> String {
+    pub(crate) fn account_label(&self, id: &AccountId) -> String {
         match self.account_names.get(id) {
             Some(name) => format!("{name} ({id})"),
             None => id.to_string(),

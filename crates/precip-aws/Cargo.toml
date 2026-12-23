@@ -36,7 +36,6 @@ serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "sync"] }
 tracing = { workspace = true, features = ["std", "attributes"] }
-uuid = { workspace = true, features = ["std", "v7"] }
 
 [lints]
 workspace = true

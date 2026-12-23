@@ -22,10 +22,8 @@ use assets::Inventory;
 use google_cloud_auth::build_errors::Error as BuildError;
 use google_cloud_auth::credentials::{Builder, Credentials};
 use precip_collect::http::{HttpError, Request};
-use precip_collect::{
-    Collected, ProgressSender, emit, error_chain, finish_batch, selected,
-};
-use precip_types::scan::{ScanTarget, TargetStatus};
+use precip_collect::{Collected, Progress, Scanned, Selection, error_chain};
+use precip_types::scan::TargetStatus;
 use precip_types::{AccountId, Provider, Scan, ScanEvent};
 use projects::Project;
 use serde::{Deserialize, Serialize};
@@ -81,46 +79,54 @@ impl Options {
             self.organization.as_deref().map(|o| named("organizations", o))
         })
     }
+
+    /// The active projects these options select, sorted by id.
+    fn select(&self, all: Vec<Project>) -> Vec<Project> {
+        let accounts =
+            Selection { only: &self.projects, except: &self.exclude_projects };
+        let mut out: Vec<Project> = all
+            .into_iter()
+            .filter(|p| {
+                p.is_active()
+                    && accounts.includes(&[p.id.as_str(), p.number.as_str()])
+            })
+            .collect();
+        out.sort_by(|a, b| a.id.cmp(&b.id));
+        out
+    }
 }
 
 /// The credential a scan signs in with.
 #[derive(Debug, Clone)]
 pub struct Credential(Credentials);
 
-/// Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS` (a
-/// service account key, workload identity federation or impersonation),
-/// else `gcloud auth application-default login`, else the metadata server
-/// on Google Cloud. `GOOGLE_CLOUD_QUOTA_PROJECT` names the project the
-/// calls are billed and rate-limited against.
-pub fn load_credential() -> Result<Credential, ScanError> {
-    Builder::default().build().map(Credential).map_err(ScanError::Credential)
-}
+impl Credential {
+    /// Application Default Credentials: `GOOGLE_APPLICATION_CREDENTIALS` (a
+    /// service account key, workload identity federation or impersonation),
+    /// else `gcloud auth application-default login`, else the metadata server
+    /// on Google Cloud. `GOOGLE_CLOUD_QUOTA_PROJECT` names the project the
+    /// calls are billed and rate-limited against.
+    pub fn load() -> Result<Self, ScanError> {
+        Builder::default().build().map(Self).map_err(ScanError::Credential)
+    }
 
-/// Scan every selected project.
-pub async fn scan_estate(
-    credential: &Credential,
-    opts: &Options,
-    progress: Option<ProgressSender>,
-) -> Result<Scan, ScanError> {
-    let gcp = Gcp::new(credential.0.clone()).map_err(ScanError::Client)?;
-    scan_with(&gcp, opts, progress).await
+    /// Scan every selected project.
+    pub async fn scan(
+        &self,
+        opts: &Options,
+        progress: &Progress,
+    ) -> Result<Scan, ScanError> {
+        let gcp = Gcp::new(self.0.clone()).map_err(ScanError::Client)?;
+        scan_with(&gcp, opts, progress).await
+    }
 }
 
 async fn scan_with(
     gcp: &Gcp,
     opts: &Options,
-    progress: Option<ProgressSender>,
+    progress: &Progress,
 ) -> Result<Scan, ScanError> {
-    let mut scan = Scan {
-        id: uuid::Uuid::now_v7().to_string(),
-        provider: Provider::Gcp,
-        started: jiff::Timestamp::now(),
-        finished: None,
-        caller: caller(gcp).await,
-        targets: Vec::new(),
-        resources: Vec::new(),
-        relationships: Vec::new(),
-    };
+    let mut scan = Scan::start(Provider::Gcp, caller(gcp).await);
 
     let scope = opts.scope();
     let all = match &scope {
@@ -128,11 +134,11 @@ async fn scan_with(
         None => projects::search(gcp).await,
     }
     .map_err(ScanError::Projects)?;
-    let selected = select(all, opts);
+    let selected = opts.select(all);
     if selected.is_empty() {
         return Err(ScanError::NoProjects);
     }
-    emit(&progress, ScanEvent::AccountsDiscovered { total: selected.len() });
+    progress.send(ScanEvent::AccountsDiscovered { total: selected.len() });
     scan.resources.extend(selected.iter().map(Project::to_resource));
 
     let batches: Vec<(String, Vec<Project>)> = match scope {
@@ -155,24 +161,15 @@ async fn scan_with(
     }
     while let Some(joined) = tasks.join_next().await {
         match joined {
-            Ok((targets, got)) => {
-                scan.targets.extend(targets);
-                scan.resources.extend(got.resources);
-                scan.relationships.extend(got.relationships);
-            }
+            Ok(scanned) => scanned.add_to(&mut scan),
             Err(e) => tracing::error!(error = %e, "project scan task failed"),
         }
     }
     scan.targets.sort_by(|a, b| a.account_id.cmp(&b.account_id));
-    scan.finished = Some(jiff::Timestamp::now());
-    let failed = scan
-        .targets
-        .iter()
-        .filter(|t| matches!(t.status, TargetStatus::Failed(_)))
-        .count();
+    let scan = scan.finish();
     tracing::info!(
         projects = scan.targets.len(),
-        failed,
+        failed = scan.failed_targets(),
         resources = scan.resources.len(),
         "Google Cloud scan finished"
     );
@@ -185,16 +182,13 @@ async fn scan_batch(
     gcp: Gcp,
     scope: &str,
     projects: &[Project],
-    progress: &Option<ProgressSender>,
-) -> (Vec<ScanTarget>, Collected) {
+    progress: &Progress,
+) -> Scanned {
     for p in projects {
-        emit(
-            progress,
-            ScanEvent::AccountStarted {
-                account_id: p.account_id(),
-                name: Some(p.display_name.clone()),
-            },
-        );
+        progress.send(ScanEvent::AccountStarted {
+            account_id: p.account_id(),
+            name: Some(p.display_name.clone()),
+        });
     }
     let project_ids: HashMap<String, String> =
         projects.iter().map(|p| (p.number.clone(), p.id.clone())).collect();
@@ -214,7 +208,7 @@ async fn scan_batch(
             let inventory = Inventory::new(kept);
             tracing::info!(scope, assets = inventory.len(), "listed assets");
             let ctx = collect::Batch { gcp, inventory, project_ids };
-            precip_collect::run(collect::all(), Arc::new(ctx)).await
+            collect::all().run(ctx).await
         }
         Err(e) => {
             tracing::warn!(scope, error = %error_chain(&e), "listing assets");
@@ -229,25 +223,7 @@ async fn scan_batch(
     };
     let accounts: Vec<AccountId> =
         projects.iter().map(Project::account_id).collect();
-    let targets = finish_batch(progress, &accounts, &got, &status);
-    (targets, got)
-}
-
-/// The active projects `opts` selects, sorted by id.
-fn select(all: Vec<Project>, opts: &Options) -> Vec<Project> {
-    let mut out: Vec<Project> = all
-        .into_iter()
-        .filter(|p| {
-            p.is_active()
-                && selected(
-                    &[p.id.as_str(), p.number.as_str()],
-                    &opts.projects,
-                    &opts.exclude_projects,
-                )
-        })
-        .collect();
-    out.sort_by(|a, b| a.id.cmp(&b.id));
-    out
+    progress.finish_batch(&accounts, got, &status)
 }
 
 /// Who the token was issued to, from Google's token information endpoint:
@@ -320,17 +296,17 @@ mod tests {
         let ids = |v: Vec<Project>| -> Vec<String> {
             v.into_iter().map(|p| p.id).collect()
         };
-        assert_eq!(ids(select(all(), &Options::default())), ["a", "b"]);
+        assert_eq!(ids(Options::default().select(all())), ["a", "b"]);
         let only = Options {
             projects: vec!["2".into(), "gone".into()],
             ..Default::default()
         };
-        assert_eq!(ids(select(all(), &only)), ["b"]);
+        assert_eq!(ids(only.select(all())), ["b"]);
         let except = Options {
             exclude_projects: vec!["a".into()],
             ..Default::default()
         };
-        assert_eq!(ids(select(all(), &except)), ["b"]);
+        assert_eq!(ids(except.select(all())), ["b"]);
     }
 
     #[test]
@@ -434,7 +410,7 @@ mod tests {
             ..Default::default()
         };
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let scan = block_on(scan_with(&gcp, &opts, Some(tx))).unwrap();
+        let scan = block_on(scan_with(&gcp, &opts, &Progress::to(tx))).unwrap();
 
         assert_eq!(scan.provider, Provider::Gcp);
         assert_eq!(scan.caller, "ana@example.com");
@@ -505,8 +481,12 @@ mod tests {
             ("projects/b/assets", ok(serde_json::json!({}))),
         ]));
         let gcp = Gcp::fake(script);
-        let scan =
-            block_on(scan_with(&gcp, &Options::default(), None)).unwrap();
+        let scan = block_on(scan_with(
+            &gcp,
+            &Options::default(),
+            &Progress::default(),
+        ))
+        .unwrap();
         assert_eq!(scan.caller, "unknown");
         let status: Vec<(&str, &TargetStatus)> = scan
             .targets
@@ -529,9 +509,12 @@ mod tests {
             "projects:search",
             ok(serde_json::json!({"projects": []})),
         )]));
-        let err =
-            block_on(scan_with(&Gcp::fake(empty), &Options::default(), None))
-                .unwrap_err();
+        let err = block_on(scan_with(
+            &Gcp::fake(empty),
+            &Options::default(),
+            &Progress::default(),
+        ))
+        .unwrap_err();
         assert!(matches!(err, ScanError::NoProjects));
         let denied = Arc::new(Script::routes(vec![(
             "projects:search",
@@ -540,9 +523,12 @@ mod tests {
                 serde_json::json!({"error": {"status": "PERMISSION_DENIED"}}),
             ),
         )]));
-        let err =
-            block_on(scan_with(&Gcp::fake(denied), &Options::default(), None))
-                .unwrap_err();
+        let err = block_on(scan_with(
+            &Gcp::fake(denied),
+            &Options::default(),
+            &Progress::default(),
+        ))
+        .unwrap_err();
         assert!(matches!(err, ScanError::Projects(_)));
     }
 }
